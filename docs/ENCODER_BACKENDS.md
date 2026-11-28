@@ -118,7 +118,10 @@ python make_video_proxy.py transcode <src> --encoder-order ffmpeg,nvenc,qsvencc
 **`custom` 在插件内被明确拒绝**（无模板 UI，日志提示改用
 auto/qsvencc/nvenc/ffmpeg 或 Tools 脚本）。源已 ≤ 代理分辨率时跳过
 （skip 分支）；已有有效 `.proxy.mp4` + `.plv.json` 时复用不再转码
-（reuse 分支）。阶段 1 **不改工程** —— 在线改 `ファイル`/`拡大率` 是阶段 2。
+（reuse 分支）。转码完成后插件会**自动在线改工程**（`ファイル`=代理、
+`拡大率`×ratio，写后读回验证；A′ F9 硬闸由映射文件驱动）——
+见 `docs/VIDEO_PROXY.md` §9 与阶段 2+3 端到端验证
+（2026-11-28，双变体导出 SHA256 `1512727C…FF60` 逐字节一致）。
 
 真机边界（2026-11-27 实测）：后台线程只允许文件/进程 I/O 与日志；
 `get_edit_state()` 在后台线程调用会让宿主崩溃
@@ -208,8 +211,8 @@ sidecar `.plv.json` 新增 `encoder_backend` 与 `encoder_command` 字段，
 - **NVEncC / ffmpeg / custom 未在本机实跑**（本机没有对应 exe），只验证了命令构造；
   在装有这些工具的机器上仍需各跑一次 `transcode` + `convert` + 预览 A/B。
 - ffmpeg 的 VFR / 音轨拷贝行为、NVEncC 的选项兼容性均属**推定**，以实跑为准。
-- 插件内生成已集成（P3-2 阶段 1，§3.2），但**在线改工程（把工程里的
-  `ファイル`/`拡大率` 换成代理并保证导出硬闸继续工作）仍属阶段 2/3，未实现**。
+- 插件内生成 + 在线改工程已集成（P3-2 阶段 1+2+3，§3.2），端到端真机验证
+  通过（2026-11-28，双变体导出 SHA256 `1512727C…FF60` 逐字节一致）。
 - P3-2 阶段 1 改动了 `src/ProxyLayer.cpp`（新增 VPG 块）、三份语言包
   （新增 `menu.vpgen`）、`tools/check_aul2.py`（17 键）；图片代理路径、
   A′ 导出硬闸与 ini 未改；用户工程与 `IMG_2329.MOV` 全程只读。

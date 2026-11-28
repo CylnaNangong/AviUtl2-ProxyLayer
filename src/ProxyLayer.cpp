@@ -74,7 +74,9 @@ static void VideoProxyRemoveHooks();
 // P3-2 stage 1: in-plugin video proxy GENERATION (transcode only, no project
 // modification). RunVideoProxyGenerate() is dispatched through the timer
 // window, so TimerWndProc (defined later) needs the prototype.
+// P3-2 stage 2: in-place project edit (ファイル -> proxy, 拡大率 x ratio).
 static int RunVideoProxyGenerate();
+static int RunVideoProxyApply();
 
 // Menus and the self-drawn settings window are runtime C++ strings, so .aul2
 // display packs cannot reach them. The official CONFIG_HANDLE solves this:
@@ -254,6 +256,7 @@ static const wchar_t* kTimerClass = L"ProxyLayerTimerWnd";
 static const UINT kMsgEditJob      = WM_APP + 1;
 static const UINT kMsgAutoProxyAll = WM_APP + 2;   // whole-PROJECT toggle
 static const UINT kMsgVPGAll       = WM_APP + 3;   // P3-2 stage 1: generate video proxies
+static const UINT kMsgVPApply      = WM_APP + 4;   // P3-2 stage 2: apply proxies to the project
 static inline bool OnHostUiThread() {
     return g_ui_thread == 0 || GetCurrentThreadId() == g_ui_thread;
 }
@@ -1300,9 +1303,24 @@ static LPCWSTR __declspec(noinline) VPGetProjectPathRaw(EDIT_SECTION* e) {
     }
 }
 
+// P3-2 stage 3: defined in the VPG block below. The plugin-maintained map
+// file is the PRIMARY metadata source for online-converted projects: the host
+// drops unknown .aup2 items, so 元の動画ファイル lines written in-process can
+// never be read back, and the disk text does not change until a manual save.
+static bool VPGReadMapFile(const std::wstring& project,
+                           std::vector<VideoProxyRec>* out);
+static bool VPGParseScale(const std::string& s, double* out);
+
 static bool VPReadProjectMeta(const std::wstring& path,
                               std::vector<VideoProxyRec>* out) {
     if (path.empty() || !out) return false;
+    // Stage 3: plugin map file FIRST. Empty/missing map falls back to the
+    // disk project text (P1 offline-converted projects keep working).
+    if (VPGReadMapFile(path, out) && !out->empty()) {
+        LogF(L"VideoProxy[scan]: meta=mapfile recs=%u", (unsigned)out->size());
+        return true;
+    }
+    out->clear();
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -1389,6 +1407,7 @@ static bool VPReadProjectMeta(const std::wstring& path,
         rec.proxyScale = m.curScale;
         out->push_back(rec);
     }
+    LogF(L"VideoProxy[scan]: meta=projecttext recs=%u", (unsigned)out->size());
     return true;
 }
 
@@ -1688,6 +1707,12 @@ static LRESULT CALLBACK TimerWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         RunVideoProxyGenerate();
         return 0;
     }
+    if (m == WM_TIMER && w == 3) {
+        // P3-2 stage 2: same retry pattern for the apply pass.
+        KillTimer(h, 3);
+        RunVideoProxyApply();
+        return 0;
+    }
     if (m == kMsgEditJob) {
         EditJob* job = reinterpret_cast<EditJob*>(l);
         if (job) {
@@ -1708,6 +1733,12 @@ static LRESULT CALLBACK TimerWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // P3-2 stage 1: same deferral pattern - the menu callback owns an
         // edit lock, so the scene walk must start after it returns.
         RunVideoProxyGenerate();
+        return 0;
+    }
+    if (m == kMsgVPApply) {
+        // P3-2 stage 2: posted by the transcode worker AFTER it finished, so
+        // this runs on the UI thread with the worker already gone.
+        RunVideoProxyApply();
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -2203,7 +2234,10 @@ static std::mutex                g_vpg_mu;
 static std::atomic<bool>         g_vpg_running{ false };
 static std::atomic<bool>         g_vpg_stop{ false };
 static std::atomic<int>          g_vpg_retries{ 0 };
+static std::atomic<bool>         g_vpg_apply_pending{ false };
+static std::atomic<int>          g_vpg_apply_retries{ 0 };
 static std::vector<VPGObjectRec> g_vpg_objects;
+static std::vector<VPGSourceRec> g_vpg_results;   // stage 2: apply data source
 static std::vector<std::string>  g_vpg_sources;
 static std::wstring              g_vpg_project;
 static std::thread               g_vpg_thread;
@@ -2439,6 +2473,10 @@ static int VPGFinishScanAndStartWorker(const ULONGLONG t0) {
 // mirrors VPForAllScenes()/ConvertAllScenes().
 static int RunVideoProxyGenerate() {
     if (!OnHostUiThread()) return -3;
+    if (g_vpg_apply_pending.load()) {
+        Log(L"VPG: apply pass pending, generate request ignored");
+        return -7;
+    }
     bool expected = false;
     if (!g_vpg_running.compare_exchange_strong(expected, true)) {
         Log(L"VPG: already running, request ignored");
@@ -2659,7 +2697,285 @@ static void VPGWorker() {
     LogF(L"VPG[done]: sources=%u ok=%d reuse=%d skipped=%d failed=%d dur=%ums",
          (unsigned)srcs.size(), ok, reuse, skipped, failed,
          (unsigned)(GetTickCount64() - t0));
+    // Stage 2: hand the results to the UI thread and apply them to the live
+    // project (ファイル -> proxy, 拡大率 x ratio). Pending flag blocks a new
+    // generate pass from clearing the data before apply consumed it.
+    if (!g_vpg_stop.load() && (ok + reuse) > 0) {
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        g_vpg_results = results;
+        if (g_timer_hwnd && IsWindow(g_timer_hwnd)) {
+            g_vpg_apply_pending.store(true);
+            PostMessageW(g_timer_hwnd, kMsgVPApply, 0, 0);
+            Log(L"VPG[apply]: queued (UI thread)");
+        }
+    }
     g_vpg_running.store(false);
+}
+
+// ---------------------------------------------------------------------------
+// P3-2 stage 2: apply the generated proxies to the LIVE project.
+// Mirrors the proven VPApplyThunk(): set_object_item_value() writes, SDK
+// readback verifies, set_edited_state() marks the project dirty. The restore
+// values live in the map file (stage 3 reads them back), so the project text
+// itself never needs the P1 metadata lines.
+// ---------------------------------------------------------------------------
+static bool VPGParseScale(const std::string& s, double* out) {
+    // Leading float, optional unit suffix (P1 kept the suffix; we regenerate
+    // with %.3f like P1's f'{x*ratio:.3f}').
+    const char* p = s.c_str();
+    while (*p == ' ' || *p == '\t') ++p;
+    char* end = nullptr;
+    const double v = std::strtod(p, &end);
+    if (end == p) return false;
+    *out = v;
+    return true;
+}
+// P3-2 stage 3: parse proxy-vpmap-<hash>.txt (written by VPGWriteMapFile) and
+// build the records the A' export gate needs. Row formats (tab-separated):
+//   src\t<origFile>\t<proxy>\t<sidecar>\t<ow>x<oh>\t<pw>x<ph>\t<backend>\t<status>
+//   obj\t<scene>\t<layer>\t<frame>\t<origFile>\t<origScale>
+// obj rows join src rows on the raw ファイル string (both were written from
+// the same scan). proxyScale is reconstructed as origScale * (ow/pw).
+static bool VPGReadMapFile(const std::wstring& project,
+                           std::vector<VideoProxyRec>* out) {
+    if (!out) return false;
+    out->clear();
+    if (project.empty()) return false;
+    const std::wstring mp = VPGMapFileFor(project);
+    if (mp.empty() || !VPGFileExists(mp)) return false;
+    HANDLE h = CreateFileW(mp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    const DWORD size = GetFileSize(h, nullptr);
+    std::string text;
+    if (size > 0 && size < 16u * 1024u * 1024u) {
+        text.resize(size);
+        DWORD got = 0;
+        ReadFile(h, &text[0], size, &got, nullptr);
+        text.resize(got);
+    }
+    CloseHandle(h);
+    struct SrcRow { std::string proxy; int ow = 0, pw = 0; };
+    std::unordered_map<std::string, SrcRow> srcs;
+    struct ObjRow { int scene = 0, layer = 0, frame = 0; std::string file, scale; };
+    std::vector<ObjRow> objs;
+    auto SplitTab = [](const std::string& line) {
+        std::vector<std::string> f;
+        size_t p = 0;
+        for (;;) {
+            const size_t t = line.find('\t', p);
+            if (t == std::string::npos) { f.push_back(line.substr(p)); break; }
+            f.push_back(line.substr(p, t - p));
+            p = t + 1;
+        }
+        return f;
+    };
+    auto ParseWH = [](const std::string& s, int* w, int* h) {
+        const size_t x = s.find('x');
+        if (x == std::string::npos || x == 0 || x + 1 >= s.size()) return false;
+        *w = std::atoi(s.substr(0, x).c_str());
+        *h = std::atoi(s.substr(x + 1).c_str());
+        return *w > 0 && *h > 0;
+    };
+    size_t pos = 0;
+    while (pos < text.size()) {
+        const size_t end = text.find('\n', pos);
+        std::string line = (end == std::string::npos)
+            ? text.substr(pos) : text.substr(pos, end - pos);
+        pos = (end == std::string::npos) ? text.size() : end + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const std::vector<std::string> f = SplitTab(line);
+        if (f[0] == "src" && f.size() >= 8) {
+            SrcRow s;
+            s.proxy = f[2];
+            int oh = 0, ph = 0;
+            if (ParseWH(f[4], &s.ow, &oh) && ParseWH(f[5], &s.pw, &ph))
+                srcs[f[1]] = s;
+        } else if (f[0] == "obj" && f.size() >= 6) {
+            ObjRow o;
+            o.scene = std::atoi(f[1].c_str());
+            o.layer = std::atoi(f[2].c_str());
+            o.frame = std::atoi(f[3].c_str());
+            o.file = f[4];
+            o.scale = f[5];
+            objs.push_back(o);
+        }
+    }
+    for (const ObjRow& o : objs) {
+        const auto it = srcs.find(o.file);
+        if (it == srcs.end()) continue;   // source failed / skipped in stage 1
+        const SrcRow& s = it->second;
+        VideoProxyRec rec;
+        rec.scene = o.scene;
+        rec.layer = o.layer;
+        rec.frame = o.frame;
+        rec.origFile = o.file;
+        rec.proxyFile = s.proxy;
+        rec.origScale = o.scale;
+        double sc = 0.0;
+        if (s.pw > 0 && s.ow > 0 && VPGParseScale(o.scale, &sc)) {
+            const double ratio = (double)s.ow / (double)s.pw;
+            char buf[64];
+            _snprintf_s(buf, _countof(buf), _TRUNCATE, "%.3f", sc * ratio);
+            rec.proxyScale = buf;
+        }
+        out->push_back(rec);
+    }
+    return true;
+}
+struct VPGApplyRec {
+    int scene = 0, layer = 0, frame = 0;
+    std::string origFile, proxyFile;   // UTF-8, as written by set_object_item_value
+    std::string origScale, proxyScale; // UTF-8, proxyScale = origScale * ratio
+};
+struct VPGApplyReq {
+    std::vector<VPGApplyRec> recs;
+    int found = 0, changed = 0, verified = 0, mismatch = 0, skipped = 0;
+};
+static void VPGApplyThunk(void* p, EDIT_SECTION* e) {
+    VPGApplyReq* r = static_cast<VPGApplyReq*>(p);
+    if (!e || !e->set_object_item_value || !e->find_object || !r) return;
+    EDIT_INFO info{};
+    if (g_edit && g_edit->get_edit_info) g_edit->get_edit_info(&info, sizeof(info));
+    for (const VPGApplyRec& rec : r->recs) {
+        if (rec.scene != info.scene_id) continue;
+        OBJECT_HANDLE o = e->find_object(rec.layer, rec.frame);
+        if (!o) { ++r->skipped; continue; }
+        // Guard against edits made while the transcode was running: only
+        // rewrite objects whose ファイル still equals the scanned original.
+        EFFECT_HANDLE list[64] = {};
+        const int n = e->get_effect_list ? e->get_effect_list(o, list, 64) : 0;
+        std::string curFile;
+        for (int i = 0; i < n; ++i) {
+            if (CopyEffectName(e, list[i]) == L"動画ファイル") {
+                curFile = CopyItem(e, list[i], L"ファイル");
+                break;
+            }
+        }
+        const std::wstring origWide = Utf8ToWide(rec.origFile.c_str());
+        const std::wstring curWide = Utf8ToWide(curFile.c_str());
+        if (!curFile.empty() && curWide != origWide) {
+            ++r->skipped;
+            LogF(L"VPG[apply]: skip layer=%d frame=%d (file changed since scan)",
+                 rec.layer, rec.frame);
+            continue;
+        }
+        bool ok = e->set_object_item_value(
+            o, L"動画ファイル", L"ファイル", rec.proxyFile.c_str());
+        if (!rec.proxyScale.empty())
+            ok = e->set_object_item_value(
+                o, L"標準描画", L"拡大率", rec.proxyScale.c_str()) && ok;
+        // set_object_item_value() returning true is not proof - read back.
+        if (ok && e->get_effect_list && e->get_effect_item_value) {
+            std::string readFile, readScale;
+            for (int i = 0; i < n; ++i) {
+                const std::wstring nm = CopyEffectName(e, list[i]);
+                if (nm == L"動画ファイル")
+                    readFile = CopyItem(e, list[i], L"ファイル");
+                else if (nm == L"標準描画")
+                    readScale = CopyItem(e, list[i], L"拡大率");
+            }
+            const bool fileOk = (readFile == rec.proxyFile);
+            const bool scaleOk = rec.proxyScale.empty() ||
+                                 (readScale == rec.proxyScale);
+            if (r->verified + r->mismatch < 2)
+                LogF(L"VPG[apply]: readback file=%d scale=%d "
+                     L"wroteLen=%u readLen=%u scaleWroteLen=%u scaleReadLen=%u",
+                     (int)fileOk, (int)scaleOk,
+                     (unsigned)rec.proxyFile.size(), (unsigned)readFile.size(),
+                     (unsigned)rec.proxyScale.size(), (unsigned)readScale.size());
+            if (fileOk && scaleOk) ++r->verified; else ++r->mismatch;
+        }
+        if (ok) ++r->changed;
+    }
+    if (r->changed && e->set_edited_state) e->set_edited_state();
+}
+// UI thread (timer window message): snapshot the worker results, walk the
+// scenes like VPForAllScenes() and rewrite the project in place.
+static int RunVideoProxyApply() {
+    if (!OnHostUiThread()) return -3;
+    if (!g_vpg_apply_pending.exchange(false)) return 0;   // stale message
+    g_vpg_apply_retries.store(0);
+    if (!g_edit || !g_edit->call_edit_section_param) return -2;
+    if (g_edit->get_edit_state &&
+        g_edit->get_edit_state() != EDIT_HANDLE::EDIT_STATE_EDIT) {
+        if (g_vpg_apply_retries < 30 && g_timer_hwnd && IsWindow(g_timer_hwnd)) {
+            ++g_vpg_apply_retries;
+            g_vpg_apply_pending.store(true);   // keep the handoff alive
+            LogF(L"VPG[apply]: host not in edit state (state=%d), retry %d/30 in 1s",
+                 g_edit->get_edit_state(), g_vpg_apply_retries.load());
+            SetTimer(g_timer_hwnd, 3, 1000, nullptr);
+        } else {
+            Log(L"VPG[apply]: host not in edit state, apply skipped (retries exhausted)");
+        }
+        return -4;
+    }
+    if (g_in_all_scenes.load()) return -5;
+    const ULONGLONG t0 = GetTickCount64();
+    // Snapshot: build per-object apply records from the scan + worker results.
+    std::vector<VPGApplyRec> all;
+    {
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        for (const VPGObjectRec& o : g_vpg_objects) {
+            if (o.srcIdx < 0 || o.srcIdx >= (int)g_vpg_results.size()) continue;
+            const VPGSourceRec& s = g_vpg_results[o.srcIdx];
+            if (s.status != VPG_OK && s.status != VPG_REUSE) continue;
+            VPGApplyRec rec;
+            rec.scene = o.scene;
+            rec.layer = o.layer;
+            rec.frame = o.frame;
+            rec.origFile = o.file;
+            rec.origScale = o.scale;
+            rec.proxyFile = WideToUtf8(s.proxy.c_str());
+            // proxyScale = origScale x ratio, P1 formatting (%.3f).
+            double sc = 0.0;
+            if (VPGParseScale(o.scale, &sc) && s.ratio > 0) {
+                char buf[64];
+                _snprintf_s(buf, _countof(buf), _TRUNCATE, "%.3f", sc * s.ratio);
+                rec.proxyScale = buf;
+            }
+            if (!rec.proxyFile.empty()) all.push_back(rec);
+        }
+    }
+    if (all.empty()) {
+        Log(L"VPG[apply]: nothing to apply");
+        return 0;
+    }
+    AllScenesGuard guard;
+    EDIT_INFO info{};
+    if (g_edit->get_edit_info) g_edit->get_edit_info(&info, sizeof(info));
+    const int original = info.scene_id;
+    SceneIdList scenes;
+    if (g_edit->enum_scene_name) g_edit->enum_scene_name(&scenes, &EnumSceneCb);
+    std::vector<int> ids;
+    ids.push_back(original);
+    if (g_edit->select_scene)
+        for (int id : scenes.ids) if (id != original) ids.push_back(id);
+    VPGApplyReq total{};
+    int failed = 0;
+    for (int id : ids) {
+        if (id != original && g_edit->select_scene && !g_edit->select_scene(id)) {
+            ++failed; continue;
+        }
+        VPGApplyReq req;
+        for (const VPGApplyRec& rec : all)
+            if (rec.scene == id) req.recs.push_back(rec);
+        req.found = (int)req.recs.size();
+        if (req.found == 0) continue;
+        if (!CallEditSection(&req, &VPGApplyThunk)) { ++failed; continue; }
+        total.changed += req.changed;
+        total.verified += req.verified;
+        total.mismatch += req.mismatch;
+        total.skipped += req.skipped;
+    }
+    if (g_edit->select_scene && original >= 0 && ids.size() > 1)
+        g_edit->select_scene(original);
+    LogF(L"VPG[apply]: done recs=%u changed=%d verified=%d mismatch=%d "
+         L"skipped=%d sceneFail=%d dur=%ums",
+         (unsigned)all.size(), total.changed, total.verified, total.mismatch,
+         total.skipped, failed, (unsigned)(GetTickCount64() - t0));
+    return total.changed;
 }
 
 // Menu callback (runs INSIDE an edit lock): defer like OnMenuAutoProxy.

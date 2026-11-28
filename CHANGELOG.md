@@ -1,9 +1,12 @@
 # Changelog
 
-## Unreleased — P3-2 阶段 1（插件内生成视频代理）
+## Unreleased — P3-2 阶段 1+2+3（插件内生成 + 在线改工程 + 导出硬闸闭环）
 
-菜单命令「生成视频代理（当前工程）」：全场景扫描视频对象 → 后台转码 →
-P1 兼容 sidecar + 插件私有映射文件。**工程内容不变**（在线改工程是阶段 2/3）。
+菜单命令「生成视频代理（当前工程）」一键完成：全场景扫描 → 后台转码 →
+**在线改工程**（`ファイル`→代理、`拡大率`×ratio，写后读回验证）→
+A′ F9 导出硬闸改由**插件映射文件**驱动（宿主丢弃未知 `.aup2` item 的绕行通道）。
+端到端真机验证：在线转换 → F9 还原 → 3 帧真导出，与原素材直接导出
+**逐字节一致**（SHA256 `1512727C…FF60`，与 2026-11-21 A′ 验证产物亦相同）。
 
 ### 新增
 
@@ -14,30 +17,44 @@ P1 兼容 sidecar + 插件私有映射文件。**工程内容不变**（在线�
   2. 后台线程转码每个唯一源（`CreateProcess`，命令与 P1 逐字一致；目标尺寸
      纵横比保持、上限 1920x1080；已 ≤ 代理分辨率 skip；有效旧产物 reuse）；
   3. 写 P1 兼容 sidecar `<源目录>\<stem>.plv.json`（`make_video_proxy.py
-     verify` 直接 VALID）与插件私有映射 `proxy-vpmap-<工程路径哈希>.txt`。
-- 后端沿用面板偏好 `proxy-encoder.txt`（auto/qsvencc/nvenc/ffmpeg；
-  custom 在插件内明确拒绝并给出日志提示）。
+     verify` 直接 VALID）与插件私有映射 `proxy-vpmap-<工程路径哈希>.txt`；
+  4. **转码完成后自动 apply**（`WM_APP+4` 编组回 UI 线程）：逐场景
+     `set_object_item_value` 写 `ファイル`=代理、`拡大率`=原値×ratio，
+     写前校验对象未被改动、写后 SDK 读回验证，`set_edited_state()` 标脏。
+- **A′ 导出硬闸元数据源升级（阶段 3）**：`VPReadProjectMeta()` 改为
+  **映射文件优先**（`meta=mapfile`），缺失/为空时兜底磁盘工程文本
+  （`meta=projecttext`，P1 离线转换的工程继续工作）。在线转换的工程因此
+  不需要写 `元の動画ファイル` 行——宿主本来就会丢弃它们。
 - 语言包三包新增 `menu.vpgen`，`tools/check_aul2.py` 升为 **17 键全包强制检查**。
 
-### 真机验证（2026-11-27，三轮，DLL 每轮逐字节恢复 `19CB4078…A57E`）
+### 真机验证（2026-11-27 ~ 28，六轮，DLL 每轮逐字节恢复 `19CB4078…A57E`）
 
-- 离线算法 harness：SHA-256 FIPS 向量 / 指纹 / HEVC+AVC stsd 探测全过；
-  顺带抓出并修复 1 MiB 栈缓冲在 `std::thread` 上的栈溢出 bug。
-- 第 1 轮修复：后台线程调用 `get_edit_state()` 使宿主崩溃
-  （WER `c0000005 @ aviutl2.exe+0x21db30`）→ 后台线程零宿主 API + UI 线程重试。
-- 第 2 轮修复：宿主在消息泵运行 ~10 s 后才加载命令行工程，扫描抢跑
-  （`found=0, project=(unsaved)`）→ 等待 `OnProjectLoad` tick + 5 s 稳定期。
-- 第 3 轮全链路通过：`sources=1 ok=1 failed=0`，QSVEncC exit=0（15,641 ms）；
-  `seed.proxy.mp4` 30,287,891 B **与 P1 验证产物逐字节一致**
-  （SHA256 `233fe9ca…`）；sidecar 指纹与 Python 重算逐字一致；
-  `make_video_proxy.py verify` → **VALID**。
+- **阶段 1（三轮）**：离线算法 harness 全过（SHA-256 FIPS 向量 / 指纹 /
+  HEVC+AVC stsd；顺带修复 1 MiB 栈缓冲在 `std::thread` 上的栈溢出）；
+  第 1 轮修复后台线程 `get_edit_state()` 崩溃（WER `c0000005 @
+  aviutl2.exe+0x21db30`）→ 后台线程零宿主 API；第 2 轮修复工程加载抢跑
+  （`found=0, project=(unsaved)`）→ 等待 `OnProjectLoad` tick + 5 s 稳定期；
+  第 3 轮全链路通过，`seed.proxy.mp4` 与 P1 验证产物**逐字节一致**
+  （SHA256 `233fe9ca…`），`make_video_proxy.py verify` → **VALID**。
+- **阶段 2+3（三轮）**：第 1 轮发现测试脚本标记时序错误（vpgen/export 标记
+  在宿主启动后才写入，而插件只在 `RegisterPlugin` 读一次）→ 修正为
+  `Start-Process` 前写入；重跑后端到端闭环全通过：
+  - reuse 转码 78 ms → `VPG[apply]: done changed=1 verified=1 mismatch=0`
+    （在线改工程，写后读回一致）；
+  - F9 → `meta=mapfile recs=1` → `restore verified=1 mismatch=0` →
+    `F9 gate restored 1 object(s) in 15 ms`（硬闸经映射文件还原）；
+  - `output_file -> 1`（18,675,468 B）→ `EDIT_STATE_SAVE observed` →
+    输出结束 `re-apply verified=1 mismatch=0`（自动切回代理）；
+  - **control 与 experiment 两个 AVI SHA256 一致**：
+    `1512727C2FA0CD3532FE99BB16ABD6D86175B374055A40042BB97CAE57A31FF60`，
+    与 2026-11-21 A′ 第五轮验证的控制组导出亦逐字节相同。
 
 ### 明确未做
 
-- **在线改工程（阶段 2）/ 映射文件消费（阶段 3）/ 端到端导出验证（阶段 4）**：
-  当前点菜单只生成代理文件，工程与预览行为不变；
 - 多源/多场景批量转码未实测（1 源 1 场景验证）；
-- NVEncC / ffmpeg 在插件内未实跑（本机无 exe，同 v0.3.8 边界）。
+- NVEncC / ffmpeg 在插件内未实跑（本机无 exe，同 v0.3.8 边界）；
+- 源目录只读时的 `<工程目录>\ProxyLayerProxy\` 回退路径已实现但未真机触发；
+- 宿主中途重启停在「原素材」安全态的行为与 A′ 相同（重新点菜单即可恢复）。
 
 ## v0.3.8 — 2026-11-23（P3-1：设置面板自选转码后端 + 工具链随包分发）
 

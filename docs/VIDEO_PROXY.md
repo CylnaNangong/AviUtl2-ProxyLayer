@@ -369,11 +369,66 @@ A′ 走「导出时读原文件」，下列问题在**导出路径**上自动�
 
 ### 8.5 未做与限制（不宣称完成）
 
-- **在线改工程（阶段 2）与映射文件消费（阶段 3）未实现**：当前点菜单只生成
-  代理文件，工程内容不变，预览不会变快——需要阶段 2/3 闭环后才生效；
+- ~~在线改工程（阶段 2）与映射文件消费（阶段 3）未实现~~ → **已于 2026-11-28
+  实现并端到端验证，见 §9**；
 - 多源/多场景批量（如 aps.aup2 32 源 308 对象）未实测，只验证 1 源 1 场景；
 - 源目录只读时回退 `<工程目录>\ProxyLayerProxy\` 已实现但未真机触发；
 - NVEncC / ffmpeg 在插件内未实跑（同 §6 边界）；
 - 新增测试资产在隔离目录 `host-test/p3-probe/`（脚本、沙箱、日志、离线
   harness）；真机 DLL 每轮逐字节恢复（`19CB4078…A57E`），用户工程与
   `IMG_2329.MOV` 只读、mtime 未变。
+
+---
+
+## 9. P3-2 阶段 2+3：在线改工程 + 映射文件硬闸（2026-11-28，真机端到端验证）
+
+### 9.1 机制
+
+| 环节 | 实现 |
+| --- | --- |
+| 触发 | 转码 worker 收尾把结果存入全局并 `PostMessage(WM_APP+4)`；UI 线程 `RunVideoProxyApply()` 消化（pending 标记防止新一轮生成清掉数据） |
+| 在线改写 | 逐场景 `CallEditSection`：`set_object_item_value(o, 動画ファイル, ファイル, 代理)` + `set_object_item_value(o, 標準描画, 拡大率, 原値×ratio)`（复刻 A′ `VPApplyThunk`：写前校验对象 `ファイル` 仍等于扫描原值 → 防转码期间用户改动导致的错位；写后 SDK 读回验证；`set_edited_state()` 标脏） |
+| 映射文件（阶段 3） | `VPReadProjectMeta()` **映射文件优先**：`proxy-vpmap-<工程路径FNV哈希>.txt` 的 `src` 行（orig→proxy、`owxph`/`pwxph` 算 ratio）× `obj` 行（scene/layer/frame/origFile/origScale）还原出与 P1 元数据行同构的记录；缺失/为空时兜底磁盘工程文本（P1 离线转换工程不受影响）。日志以 `meta=mapfile` / `meta=projecttext` 区分来源 |
+| F9 硬闸 | `VideoProxyOnF9()` 链路零改动——只是它的数据源从「磁盘文本」变成「映射文件优先」。还原值 = obj 行原值；输出结束的自动切回用进程内 `g_vp_by_scene` 缓存（A′ 原机制） |
+
+**为什么阶段 2 必须连着阶段 3 做**：在线改完工程后，磁盘文本没有（也不会有）
+`元の動画ファイル` 行（宿主丢弃未知 item，插件也刻意不再写它们）——若
+`VPReadProjectMeta` 不改，F9 会 `found=0` 完全 no-op，导出将静默使用代理
+（画质损失）。映射文件就是替代的持久化通道。
+
+### 9.2 端到端真机验证（`host-test/p3-probe/run-vpgen-export.ps1`，双变体）
+
+- control：工程原样（映射文件已删）→ F9 → `meta=projecttext recs=0` →
+  `F9 gate restored 0 object(s)`（no-op）→ 原素材导出 18,675,468 B。
+- experiment：插件自动生成（**reuse 分支** 78 ms）→
+  `VPG[apply]: done recs=1 changed=1 verified=1 mismatch=0`（在线改工程，写后
+  读回一致）→ F9 → `meta=mapfile recs=1` →
+  `VideoProxy[apply]: restore verified=1 mismatch=0 changed=1` →
+  `F9 gate restored 1 object(s) in 15 ms` → `output_file -> 1` →
+  `EDIT_STATE_SAVE observed` → 输出结束
+  `re-apply verified=1 mismatch=0 changed=1`（自动切回代理）。
+- **逐字节对比**：
+  ```
+  control    sha256=1512727C2FA0CD3532FE99BB16ABD6D86175B374055A40042BB97CAE57A31FF60 size=18675468
+  experiment sha256=1512727C2FA0CD3532FE99BB16ABD6D86175B374055A40042BB97CAE57A31FF60 size=18675468
+  BYTE-IDENTICAL: export frames are identical
+  ```
+  且该哈希与 2026-11-21 A′ 第五轮验证的控制组 AVI **逐字节相同**——
+  在线转换 → 还原 → 导出的产物与历史验证基线一致。
+
+### 9.3 过程记录
+
+第 1 轮双变体均无产物：测试脚本把 `proxy-vpgen.on` / `proxy-vpexport.on`
+放在宿主启动**之后**写入，而插件只在 `RegisterPlugin()` 读一次标记武装
+测试线程（`run-export-equiv.ps1` 原版是 `Start-Process` 前写入）。
+修正为启动前写入 + 重跑即全通过。环境每轮逐字节恢复
+（`19CB4078…A57E`），用户工程与 `IMG_2329.MOV` mtime 未变。
+
+### 9.4 未做与限制
+
+- 多源/多场景批量（aps.aup2 的 32 源 308 对象）未实测；
+- NVEncC / ffmpeg 插件内未实跑；`custom` 拒绝；
+- 源目录只读的回退目录未真机触发；
+- 映射文件是插件私有数据：删除它（或换机器）后，在线转换过的工程在 F9 时
+  `meta=projecttext recs=0` → no-op → 导出会用代理（预览态保存的工程才有
+  此风险；正常导出态工程不受影响）。后续可考虑把映射并入 sidecar 目录。
