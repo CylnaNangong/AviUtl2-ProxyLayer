@@ -35,6 +35,7 @@ menu.auto=整个工程自动代理 (开/关)
 menu.settings=设置窗口 (显示/隐藏)
 menu.keepall=全部图层保持原图 (脚本兼容)
 menu.restore=恢复全部代理
+menu.vpgen=生成视频代理（当前工程）
 encoder=转码后端（生成视频代理）
 test=测试
 encoder_ok=可用

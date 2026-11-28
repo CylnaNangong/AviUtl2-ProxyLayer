@@ -1,9 +1,10 @@
 # 转码后端（Encoder Backends）
 
-> 适用对象：`Tools/make_video_proxy.py`（随 Release 分发）与插件设置面板（v0.3.8 起）。
+> 适用对象：`Tools/make_video_proxy.py`（随 Release 分发）、插件设置面板（v0.3.8 起）
+> 与插件内生成命令（P3-2 阶段 1，2026-11-27）。
 > 状态：**QSVEncC 已真机验证且逐字节零回归；NVEncC / ffmpeg / custom 仅命令构造级验证**。
 > 方向 A 解除硬编码；v0.3.8 加入面板后端选择 / 测试按钮并把工具链打进两个
-> 发布 zip。**在线转码仍未集成进插件**（P3-2）。
+> 发布 zip。**插件内在线转码已集成（P3-2 阶段 1，见 §3.2）；在线改工程仍属阶段 2**。
 
 ---
 
@@ -98,7 +99,32 @@ python make_video_proxy.py transcode <src> --encoder-order ffmpeg,nvenc,qsvencc
 探测顺序：环境变量 → PATH（`SearchPathW`）→ 已知安装路径（`auto` 按
 `qsvencc → nvenc → ffmpeg` 依次尝试）。测试按钮**不做任何转码、不改工程**。
 
-> 面板里的选择目前供配套工具使用；插件自身还不会据此自动转码当前工程（P3-2）。
+### 3.2 插件内生成视频代理（P3-2 阶段 1，2026-11-27）
+
+编辑菜单新增 **`ProxyLayer\動画プロキシを生成（この工程）`**（简中包：
+「生成视频代理（当前工程）」）。点击后插件自动完成：
+
+1. **全场景扫描**（UI 线程，`ConvertAllScenes()` 模式）：收集每个
+   `動画ファイル` 对象的 `ファイル` / 標準描画 `拡大率` / (scene, layer, frame)；
+2. **后台转码**（`std::thread`，只做 `CreateProcess`）：每个唯一源按所选后端
+   转码到 `<源目录>\<stem>.proxy.mp4`（P1 命名），目标尺寸保持纵横比、
+   上限 1920x1080（16:9 4K 源产出与 P1 逐字相同的命令与产物）；
+3. **P1 兼容产物**：sidecar `<stem>.plv.json`（字段与 `make_video_proxy.py`
+   一致，含 `original_fingerprint`，`make_video_proxy.py verify` 可直接消费）；
+   插件私有映射 `proxy-vpmap-<工程路径哈希>.txt`（DLL 目录，src/obj 行，
+   供阶段 2 在线改工程与导出硬闸使用）。
+
+后端支持范围：`auto` / `qsvencc` / `nvenc` / `ffmpeg`（与面板一致）。
+**`custom` 在插件内被明确拒绝**（无模板 UI，日志提示改用
+auto/qsvencc/nvenc/ffmpeg 或 Tools 脚本）。源已 ≤ 代理分辨率时跳过
+（skip 分支）；已有有效 `.proxy.mp4` + `.plv.json` 时复用不再转码
+（reuse 分支）。阶段 1 **不改工程** —— 在线改 `ファイル`/`拡大率` 是阶段 2。
+
+真机边界（2026-11-27 实测）：后台线程只允许文件/进程 I/O 与日志；
+`get_edit_state()` 在后台线程调用会让宿主崩溃
+（`c0000005 @ aviutl2.exe+0x21db30`，与 `call_edit_section_param` 的
++0x215c50 同类）；宿主在消息泵运行 ~10 s 后才解析命令行加载工程，
+标记驱动的自动化必须等 `OnProjectLoad` 信号。
 
 ---
 
@@ -153,6 +179,28 @@ sidecar `.plv.json` 新增 `encoder_backend` 与 `encoder_command` 字段，
   30,287,891 B）⇒ 默认路径产物不变，P1 的 56.5–56.8% 提速结论继续成立。
 - P1 夹具 sidecar 在实跑后已从备份逐字节恢复（`cmp` 通过）。
 
+### 5.1 插件内生成入口验证（P3-2 阶段 1，2026-11-27）
+
+三轮真机（`host-test/p3-probe/run-vpgen.ps1`，日志 `vpgen-run-1.log`）：
+
+- **离线算法 harness**（源码函数原样提取，`host-test/p3-probe/vpg_offline_test.cpp`）：
+  SHA-256 FIPS 向量 OK；`IMG_2329.MOV` 指纹 `4b17b781…` 与 Python/契约文档
+  逐字一致；HEVC（hvc1）与 H.264（avc1）两种 stsd 探测均 OK；
+  `3840x2160 → 1920x1080` 精确复现。harness 顺带抓出并修复一个真实 bug：
+  1 MiB 缓冲在 `std::thread`（默认栈 1 MiB）上栈溢出，已改堆分配。
+- **第 1 轮**：宿主启动崩溃（WER `c0000005 @ aviutl2.exe+0x21db30`）→
+  根因后台线程调用 `get_edit_state()` → 修复为后台线程零宿主 API + UI 线程
+  `WM_TIMER` 重试。
+- **第 2 轮**：`found=0, project=(unsaved)` → 宿主在消息泵运行 ~10 s 后才
+  解析命令行加载工程，扫描抢跑 → 修复为等待 `OnProjectLoad` tick + 5 s 稳定期。
+- **第 3 轮全链路通过**：scan `found=1`（15 ms）→ QSVEncC `exit=0`
+  （15,641 ms）→ `seed.proxy.mp4` 30,287,891 B **与 P1 验证产物逐字节一致**
+  （SHA256 `233fe9ca…`）→ sidecar 指纹 `37bce3a8…` 与 Python 重算一致 →
+  **`make_video_proxy.py verify` 对插件写的 sidecar 输出 VALID** →
+  映射文件 525 B 写入（src + obj 行，obj 行含 scene/layer/frame/原拡大率）。
+  `VPG[done]: sources=1 ok=1 reuse=0 skipped=0 failed=0 dur=15688ms`。
+- 真机 DLL 每轮 `finally` 逐字节恢复（`19CB4078…A57E`），工程与素材只读。
+
 ---
 
 ## 6. 未验证与边界（不宣称全部后端可用）
@@ -160,8 +208,9 @@ sidecar `.plv.json` 新增 `encoder_backend` 与 `encoder_command` 字段，
 - **NVEncC / ffmpeg / custom 未在本机实跑**（本机没有对应 exe），只验证了命令构造；
   在装有这些工具的机器上仍需各跑一次 `transcode` + `convert` + 预览 A/B。
 - ffmpeg 的 VFR / 音轨拷贝行为、NVEncC 的选项兼容性均属**推定**，以实跑为准。
-- 视频代理仍是**离线工具链**（v0.3.8 起随 `Tools/` 分发），插件已能选择 /
-  测试后端，但还不会自动对当前工程在线转码与改工程（P3-2）。
-- v0.3.8 改动了 `ProxyLayer.aux2`（面板）、三份语言包（新增 4 个 `[Panel]` 键）、
-  `tools/check_aul2.py` 与 `packaging/build_release.py`；图片代理路径与
-  A′ 导出硬闸未改；用户工程与 `IMG_2329.MOV` 全程只读。
+- 插件内生成已集成（P3-2 阶段 1，§3.2），但**在线改工程（把工程里的
+  `ファイル`/`拡大率` 换成代理并保证导出硬闸继续工作）仍属阶段 2/3，未实现**。
+- P3-2 阶段 1 改动了 `src/ProxyLayer.cpp`（新增 VPG 块）、三份语言包
+  （新增 `menu.vpgen`）、`tools/check_aul2.py`（17 键）；图片代理路径、
+  A′ 导出硬闸与 ini 未改；用户工程与 `IMG_2329.MOV` 全程只读。
+  多源/多场景批量转码未实测（目前 1 源 1 场景验证）。

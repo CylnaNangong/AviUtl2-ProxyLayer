@@ -46,6 +46,8 @@ PANEL_KEYS = [
     "menu.auto", "menu.settings", "menu.keepall", "menu.restore",
     # v0.3.8: encoder backend selector + probe button
     "encoder", "test", "encoder_ok", "encoder_missing",
+    # P3-2 stage 1: in-plugin video proxy generation menu command
+    "menu.vpgen",
 ]
 
 C_STRING = r'L"((?:[^"\\]|\\.)*)"'

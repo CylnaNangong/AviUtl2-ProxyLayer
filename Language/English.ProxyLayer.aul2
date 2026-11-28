@@ -35,6 +35,7 @@ menu.auto=Auto Proxy (All Scenes) ON/OFF
 menu.settings=Settings Window (Show/Hide)
 menu.keepall=Keep All Layers Full-Res (Script Compat)
 menu.restore=Restore All Proxies
+menu.vpgen=Generate Video Proxies (This Project)
 encoder=Encoder (video proxy transcode)
 test=Test
 encoder_ok=Available

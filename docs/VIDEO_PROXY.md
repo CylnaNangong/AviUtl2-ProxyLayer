@@ -325,3 +325,55 @@ A′ 走「导出时读原文件」，下列问题在**导出路径**上自动�
 五轮真机测试都只临时替换真机 `ProxyLayer.aux2`，`finally` 里从备份逐字节恢复并
 做 SHA256 校验（`19CB4078…A57E`）；探针用的 `module.ini` 信任登记同样逐字节恢复。
 用户工程 `aps.aup2` 与 `IMG_2329.MOV` 全程只读、mtime 未变，宿主进程全部退出。
+
+---
+
+## 8. P3-2 阶段 1：插件内生成视频代理（2026-11-27，真机验证）
+
+### 8.1 目标与边界
+
+目标（交接文档 §5）：菜单命令「生成视频代理（当前工程）」把视频代理从
+「手动跑 Tools/ 脚本 + 派生工程 + 重新打开」变成插件内一键生成。
+**阶段 1 只做「扫描 + 后台转码 + 产物落盘」，不改工程**——在线改
+`ファイル`/`拡大率` 是阶段 2（与阶段 3 的映射文件消费一起验证）。
+
+### 8.2 实现（`src/ProxyLayer.cpp` VPG 块，约 460 行）
+
+| 环节 | 机制 |
+| --- | --- |
+| 触发 | 编辑菜单 `ProxyLayer\動画プロキシを生成（この工程）`（`menu.vpgen`，三包 17 键）→ `PostMessage(WM_APP+3)` 延迟到 edit callback 之外（`OnMenuAutoProxy` 模式） |
+| 扫描 | UI 线程全场景（`VPForAllScenes` 模式：`enum_scene_name` + `select_scene` + 每场景一次 `CallEditSection`），收集 `動画ファイル` 的 `ファイル`、標準描画 `拡大率`、`(scene, layer, start_frame)`；按解析后绝对路径大小写不敏感去重 |
+| 转码 | `std::thread` 只做 `CreateProcess`；命令与 P1 逐字一致（`--avhw -i … -o … -c h264 --gop-len 60 --cqp 32 --output-res … --audio-copy`）；目标尺寸纵横比保持、偶数取整、上限 1920x1080；输出 `<源目录>\<stem>.proxy.mp4` |
+| 产物 | P1 兼容 sidecar `<stem>.plv.json`（10 字段同 P1，`make_video_proxy.py verify` 直接 VALID）；插件私有映射 `proxy-vpmap-<工程路径FNV哈希>.txt`（`src`/`obj` 行 = 阶段 2/3 的数据源） |
+| 后端 | `auto/qsvencc/nvenc/ffmpeg` 复用 `FindEncoderExe()` 与 `proxy-encoder.txt`；`custom` 拒绝（无模板 UI）；源 ≤ 代理分辨率 skip；已有有效产物 reuse |
+
+### 8.3 真机三轮与两次修复
+
+| 轮次 | 现象 | 根因与修复 |
+| --- | --- | --- |
+| 1 | 宿主启动 16 s 后崩溃 | WER `c0000005 @ aviutl2.exe+0x21db30`：后台线程轮询 `get_edit_state()`。实测 **EDIT_HANDLE 方法一律禁止后台线程调用**（与 `call_edit_section_param` +0x215c50 同类）。修复：后台线程零宿主 API；状态等待改 UI 线程 `WM_TIMER` 重试（1 s × 30） |
+| 2 | `found=0, project=(unsaved)` | 宿主日志：`19:09:40` 插件派发 → `19:09:50` 宿主才 `parseCommandLine` 加载工程 → 扫描抢跑。修复：标记驱动流程等待 `OnProjectLoad` tick（原子量，不调宿主 API）+ 5 s 稳定期 |
+| 3 | **全链路通过** | `found=1`（15 ms）→ QSVEncC `exit=0`（15,641 ms）→ `VPG[done]: sources=1 ok=1 reuse=0 skipped=0 failed=0 dur=15688ms` |
+
+### 8.4 等价性证据（插件产物 vs P1 工具链）
+
+- `seed.proxy.mp4`（插件在宿主内转码，30,287,891 B）SHA256
+  `233fe9ca34473e1f6faceb53c6be726480c594421241632465cced5ef32e382b`
+  = P1 真机验证过的 `proxy-1080-gop.mp4`，**逐字节一致**；
+- sidecar `original_fingerprint` `37bce3a8121d88cd43fecb2c` 与 Python 按同一
+  P1 算法重算值逐字一致（C++ SHA-256 移植正确，离线 harness 另有 FIPS 向量
+  `ba7816bf…` OK）；
+- `make_video_proxy.py verify` 对插件写的 sidecar 输出 **VALID**；
+- 映射文件 obj 行 `obj\t0\t1\t0\t<seed.MOV>\t50.000`——scene/layer/frame/
+  原拡大率齐备。
+
+### 8.5 未做与限制（不宣称完成）
+
+- **在线改工程（阶段 2）与映射文件消费（阶段 3）未实现**：当前点菜单只生成
+  代理文件，工程内容不变，预览不会变快——需要阶段 2/3 闭环后才生效；
+- 多源/多场景批量（如 aps.aup2 32 源 308 对象）未实测，只验证 1 源 1 场景；
+- 源目录只读时回退 `<工程目录>\ProxyLayerProxy\` 已实现但未真机触发；
+- NVEncC / ffmpeg 在插件内未实跑（同 §6 边界）；
+- 新增测试资产在隔离目录 `host-test/p3-probe/`（脚本、沙箱、日志、离线
+  harness）；真机 DLL 每轮逐字节恢复（`19CB4078…A57E`），用户工程与
+  `IMG_2329.MOV` 只读、mtime 未变。

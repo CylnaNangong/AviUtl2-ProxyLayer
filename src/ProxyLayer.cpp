@@ -54,6 +54,11 @@ static DWORD             g_host_version = 0;
 static CONFIG_HANDLE*    g_config = nullptr;   // InitializeConfig(), before InitializePlugin()
 static std::atomic<int>  g_event_state{ -1 };
 static std::mutex        g_mu;
+// P3-2 stage 1: tick of the last OnProjectLoad (set in OnProjectLoad below).
+// The headless marker worker polls THIS ATOMIC - never a host API - because
+// the host parses the command line and loads the project ~10 s AFTER the
+// message pump already runs; a dispatch based on time alone races the load.
+static std::atomic<DWORD> g_vpg_project_load_tick{ 0 };
 
 // A' video-proxy export gate (P2). Declared here because OnStateChanged()
 // and RunPeriodicPass() are defined before the implementation block below.
@@ -65,6 +70,11 @@ static void VideoProxyOnState(int state);
 static void VideoProxyExportTick();
 static void VideoProxyInstallHooks();
 static void VideoProxyRemoveHooks();
+
+// P3-2 stage 1: in-plugin video proxy GENERATION (transcode only, no project
+// modification). RunVideoProxyGenerate() is dispatched through the timer
+// window, so TimerWndProc (defined later) needs the prototype.
+static int RunVideoProxyGenerate();
 
 // Menus and the self-drawn settings window are runtime C++ strings, so .aul2
 // display packs cannot reach them. The official CONFIG_HANDLE solves this:
@@ -243,6 +253,7 @@ static HWND  g_timer_hwnd = nullptr;
 static const wchar_t* kTimerClass = L"ProxyLayerTimerWnd";
 static const UINT kMsgEditJob      = WM_APP + 1;
 static const UINT kMsgAutoProxyAll = WM_APP + 2;   // whole-PROJECT toggle
+static const UINT kMsgVPGAll       = WM_APP + 3;   // P3-2 stage 1: generate video proxies
 static inline bool OnHostUiThread() {
     return g_ui_thread == 0 || GetCurrentThreadId() == g_ui_thread;
 }
@@ -442,6 +453,7 @@ static void OnProjectLoad(PROJECT_FILE*) {
     const bool on = PrefSwitchExists();
     g_auto_proxy.store(on);
     g_watch_dirty.store(true);
+    g_vpg_project_load_tick.store(GetTickCount());
     LogF(L"OnProjectLoad: auto-proxy=%s (global preference)",
          on ? L"ON" : L"OFF");
 }
@@ -1670,6 +1682,12 @@ static LRESULT CALLBACK TimerWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         RunPeriodicPass();
         return 0;
     }
+    if (m == WM_TIMER && w == 2) {
+        // P3-2 stage 1: delayed retry when the host was not in EDIT state yet.
+        KillTimer(h, 2);
+        RunVideoProxyGenerate();
+        return 0;
+    }
     if (m == kMsgEditJob) {
         EditJob* job = reinterpret_cast<EditJob*>(l);
         if (job) {
@@ -1684,6 +1702,12 @@ static LRESULT CALLBACK TimerWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         // Deferred from the menu callback (which owns an edit lock). By the
         // time this message is dispatched the lock is released.
         ConvertAllScenes(w != 0);
+        return 0;
+    }
+    if (m == kMsgVPGAll) {
+        // P3-2 stage 1: same deferral pattern - the menu callback owns an
+        // edit lock, so the scene walk must start after it returns.
+        RunVideoProxyGenerate();
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -1909,6 +1933,820 @@ static std::wstring TestEncoderBackend(const std::string& backend) {
     _snwprintf_s(tail, _countof(tail), _TRUNCATE, L"  (exit %u)", (unsigned)code);
     return T(L"encoder_ok", L"利用可能 / available") +
            std::wstring(L": ") + exe + tail;
+}
+
+//------------------------------------------------------------------------------
+// P3-2 stage 1 (2026-11-27): in-plugin video proxy GENERATION.
+//
+// Menu command 「動画プロキシを生成（この工程）」: walks the whole project,
+// collects every 動画ファイル object's source, transcodes each unique source
+// on a background thread (CreateProcess only - no SDK calls off the UI
+// thread, see the EDIT_SECTION crash note near the globals), and writes:
+//   - <source dir>/<stem>.proxy.mp4     P1-compatible proxy name
+//   - <source dir>/<stem>.plv.json      P1-compatible sidecar (same fields)
+//   - proxy-vpmap-<hash>.txt            plugin-private per-object map (stage 3
+//                                       will feed it to VPReadProjectMeta)
+// The PROJECT IS NOT MODIFIED in stage 1 - that is stage 2, and it must be
+// designed and verified separately (edit lock + metadata persistence).
+//
+// Deviations from the P1 tool (documented, deliberate):
+//   - sources at/below the proxy resolution are SKIPPED (P1 assumed 4K input);
+//   - target dims preserve aspect (16:9 4K sources produce the byte-identical
+//     1920x1080 command P1 validated);
+//   - the `custom` backend is rejected with a log line (the plugin has no
+//     template UI yet - use the Tools script for that);
+//   - per-object hardlink fanout is deferred to stage 2, when the project
+//     rewrite knows which objects share which source.
+//------------------------------------------------------------------------------
+static bool TryMakeWritableDir(const std::wstring& d, DWORD* err);  // defined below (cache section)
+
+static bool VPGIsVideoPath(const std::string& p) {
+    const size_t d = p.find_last_of('.');
+    if (d == std::string::npos) return false;
+    const char* ext = p.c_str() + d + 1;
+    static const char* kExt[] = { "mov", "mp4", "mkv", "avi", "webm", "m4v" };
+    for (const char* e : kExt) if (_stricmp(ext, e) == 0) return true;
+    return false;
+}
+static std::wstring VPGDirName(const std::wstring& p) {
+    const size_t s = p.find_last_of(L"\\/");
+    return (s == std::wstring::npos) ? std::wstring() : p.substr(0, s);
+}
+static std::wstring VPGStemName(const std::wstring& p) {
+    const size_t s = p.find_last_of(L"\\/");
+    std::wstring f = (s == std::wstring::npos) ? p : p.substr(s + 1);
+    const size_t d = f.find_last_of(L'.');
+    if (d != std::wstring::npos && d > 0) f = f.substr(0, d);
+    return f;
+}
+static std::wstring VPGResolveSourceWide(const std::string& raw,
+                                         const std::wstring& project) {
+    std::wstring w = Utf8ToWide(raw.c_str());
+    if (w.empty()) return w;
+    const bool absolute = (w.size() >= 2 && (w[1] == L':' || (w[0] == L'\\' && w[1] == L'\\')));
+    if (!absolute) {
+        // P1 only ever wrote absolute paths; be tolerant of project-relative.
+        const size_t s = project.find_last_of(L"\\/");
+        if (s == std::wstring::npos || project.size() <= 2) return L"";
+        w = project.substr(0, s + 1) + w;
+    }
+    wchar_t full[1024] = {};
+    if (!GetFullPathNameW(w.c_str(), 1024, full, nullptr)) return L"";
+    return full;
+}
+static bool VPGFileExists(const std::wstring& p) {
+    return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+// --- SHA-256 (FIPS 180-4), only for the P1-compatible source fingerprint ----
+struct Sha256 {
+    uint32_t st[8] = { 0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+                       0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u };
+    uint64_t len = 0;
+    uint8_t  buf[64];
+    size_t   fill = 0;
+    static uint32_t rotr(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+    void block(const uint8_t* p) {
+        static const uint32_t K[64] = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+            0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+            0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+            0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+            0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+            0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+            0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+            0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+            0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u };
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i)
+            w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+                   ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+        for (int i = 16; i < 64; ++i) {
+            const uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            const uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = st[0], b = st[1], c = st[2], d = st[3];
+        uint32_t e = st[4], f = st[5], g = st[6], hh = st[7];
+        for (int i = 0; i < 64; ++i) {
+            const uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            const uint32_t ch = (e & f) ^ (~e & g);
+            const uint32_t t1 = hh + S1 + ch + K[i] + w[i];
+            const uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            const uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+            const uint32_t t2 = S0 + mj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        st[0] += a; st[1] += b; st[2] += c; st[3] += d;
+        st[4] += e; st[5] += f; st[6] += g; st[7] += hh;
+    }
+    void update(const void* data, size_t n) {
+        const uint8_t* p = (const uint8_t*)data;
+        len += n;
+        while (n) {
+            const size_t take = (64 - fill < n) ? (64 - fill) : n;
+            std::memcpy(buf + fill, p, take);
+            fill += take; p += take; n -= take;
+            if (fill == 64) { block(buf); fill = 0; }
+        }
+    }
+    void finish(uint8_t out[32]) {
+        const uint64_t bits = len * 8;
+        const uint8_t one = 0x80, zero = 0;
+        update(&one, 1);
+        while (fill != 56) update(&zero, 1);
+        uint8_t l[8];
+        for (int i = 0; i < 8; ++i) l[i] = (uint8_t)(bits >> (56 - i * 8));
+        update(l, 8);
+        for (int i = 0; i < 8; ++i) {
+            out[i * 4]     = (uint8_t)(st[i] >> 24);
+            out[i * 4 + 1] = (uint8_t)(st[i] >> 16);
+            out[i * 4 + 2] = (uint8_t)(st[i] >> 8);
+            out[i * 4 + 3] = (uint8_t)(st[i]);
+        }
+    }
+};
+// P1 fingerprint(): sha256(abspath_utf8 + decimal size + decimal int(mtime) +
+// first 1 MiB)[:24 hex]. The PATH IS PART OF THE HASH (P2_SIDECAR_CONTRACT.md
+// section 5) - never compare against a different path's fingerprint.
+static std::string VPGFingerprint24(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) return "";
+    const unsigned long long size =
+        ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+    const long long ft =
+        ((long long)fad.ftLastWriteTime.dwHighDateTime << 32) |
+        fad.ftLastWriteTime.dwLowDateTime;
+    const long long mt = ft / 10000000LL - 11644473600LL;   // unix seconds
+    Sha256 h;
+    const std::string abs = WideToUtf8(path.c_str());
+    h.update(abs.data(), abs.size());
+    const std::string s1 = std::to_string(size);
+    h.update(s1.data(), s1.size());
+    const std::string s2 = std::to_string(mt);
+    h.update(s2.data(), s2.size());
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return "";
+    // 1 MiB on the HEAP: this runs on the VPG worker std::thread whose default
+    // stack reserve is 1 MiB - a stack buffer here would overflow silently.
+    std::vector<uint8_t> head(1u << 20);
+    DWORD got = 0;
+    ReadFile(fh, head.data(), (DWORD)head.size(), &got, nullptr);
+    CloseHandle(fh);
+    h.update(head.data(), (size_t)got);
+    uint8_t dg[32];
+    h.finish(dg);
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    for (int i = 0; i < 12; ++i) {
+        out += hex[dg[i] >> 4];
+        out += hex[dg[i] & 15];
+    }
+    return out;
+}
+
+// --- P1 mp4_size() port: first visual sample entry inside stsd --------------
+static bool VPGMp4ProbeSize(const std::wstring& path, int* w, int* h) {
+    HANDLE fh = CreateFileW(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(fh, &sz) || sz.QuadPart < 32) { CloseHandle(fh); return false; }
+    const long long HEAD = 8LL << 20;
+    std::vector<uint8_t> headv, tailv;
+    uint8_t* bufs[2] = { nullptr, nullptr };
+    size_t lens[2] = { 0, 0 };
+    const size_t hn = (size_t)((sz.QuadPart < HEAD) ? sz.QuadPart : HEAD);
+    headv.resize(hn);
+    DWORD got = 0;
+    ReadFile(fh, headv.data(), (DWORD)hn, &got, nullptr);
+    lens[0] = got; bufs[0] = headv.data();
+    if (sz.QuadPart > HEAD) {
+        LARGE_INTEGER pos; pos.QuadPart = sz.QuadPart - HEAD;
+        if (SetFilePointerEx(fh, pos, nullptr, FILE_BEGIN)) {
+            tailv.resize((size_t)HEAD);
+            DWORD got2 = 0;
+            ReadFile(fh, tailv.data(), (DWORD)HEAD, &got2, nullptr);
+            lens[1] = got2; bufs[1] = tailv.data();
+        }
+    }
+    CloseHandle(fh);
+    for (int b = 0; b < 2; ++b) {
+        if (!bufs[b]) continue;
+        const uint8_t* d = bufs[b];
+        const size_t n = lens[b];
+        size_t first = (size_t)-1;
+        size_t last = (size_t)-1;
+        for (size_t i = 0; i + 4 <= n; ++i) {
+            if (d[i] == 's' && d[i + 1] == 't' && d[i + 2] == 's' && d[i + 3] == 'd') {
+                if (first == (size_t)-1) first = i;
+                last = i;
+            }
+        }
+        size_t hits[2] = { first, last };
+        for (size_t hi = 0; hi < 2; ++hi) {
+            const size_t s = hits[hi];
+            if (s == (size_t)-1) continue;
+            const size_t base = s + 4;
+            static const char* kTags[] = { "avc1", "hev1", "hvc1", "av01", "mp4v" };
+            for (const char* tag : kTags) {
+                size_t i = (size_t)-1;
+                const size_t lim = (base + 4096 < n) ? (base + 4096) : n;
+                for (size_t k = base; k + 4 <= lim; ++k) {
+                    if (d[k] == tag[0] && d[k + 1] == tag[1] &&
+                        d[k + 2] == tag[2] && d[k + 3] == tag[3]) { i = k; break; }
+                }
+                if (i == (size_t)-1 || i + 32 > n) continue;
+                const int tw = (d[i + 28] << 8) | d[i + 29];
+                const int th = (d[i + 30] << 8) | d[i + 31];
+                if (16 <= tw && tw <= 16384 && 16 <= th && th <= 16384) {
+                    *w = tw; *h = th;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// --- stage 1 data model ------------------------------------------------------
+struct VPGObjectRec {
+    int scene = 0, layer = 0, frame = 0;
+    std::string file;      // 動画ファイル ファイル value (UTF-8, as in project)
+    std::string scale;     // 標準描画 拡大率 value (UTF-8, may be empty)
+    int srcIdx = -1;
+};
+enum { VPG_PENDING = 0, VPG_OK = 1, VPG_REUSE = 2, VPG_SKIP = 3, VPG_FAIL = 4 };
+struct VPGSourceRec {
+    std::string path;          // raw project form
+    std::wstring resolved;     // absolute wide
+    std::wstring proxy, sidecar;
+    int ow = 0, oh = 0, pw = 0, ph = 0;
+    double ratio = 0.0;
+    std::string backend, encoderArgs, fingerprint, err;
+    int status = VPG_PENDING;
+    unsigned long long bytes = 0;
+    DWORD durMs = 0;
+};
+static std::mutex                g_vpg_mu;
+static std::atomic<bool>         g_vpg_running{ false };
+static std::atomic<bool>         g_vpg_stop{ false };
+static std::atomic<int>          g_vpg_retries{ 0 };
+static std::vector<VPGObjectRec> g_vpg_objects;
+static std::vector<std::string>  g_vpg_sources;
+static std::wstring              g_vpg_project;
+static std::thread               g_vpg_thread;
+static std::thread               g_vpg_test_thread;
+static void VPGWorker();                        // defined below
+static void VPGWriteMapFile(const std::wstring& project,
+                            const std::vector<VPGObjectRec>& objs,
+                            const std::vector<VPGSourceRec>& results);
+
+static unsigned long long VPGPathHash(const std::wstring& w) {
+    unsigned long long hv = 1469598103934665603ull;
+    for (wchar_t c : w) {
+        const wchar_t lc = (wchar_t)towlower(c);
+        hv ^= (unsigned long long)(lc & 0xFF); hv *= 1099511628211ull;
+        hv ^= (unsigned long long)((lc >> 8) & 0xFF); hv *= 1099511628211ull;
+    }
+    return hv;
+}
+static std::wstring VPGMapFileFor(const std::wstring& project) {
+    wchar_t buf[80];
+    _snwprintf_s(buf, _countof(buf), _TRUNCATE, L"proxy-vpmap-%016llX.txt",
+                 VPGPathHash(project));
+    return PluginDataFile(buf);
+}
+static bool VPGWriteFileUtf8(const std::wstring& path, const std::string& data) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    WriteFile(h, data.data(), (DWORD)data.size(), &written, nullptr);
+    CloseHandle(h);
+    return written == data.size();
+}
+static std::string VPGJsonEscape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    char b[8];
+    for (unsigned char c : s) {
+        switch (c) {
+        case '\\': out += "\\\\"; break;
+        case '"':  out += "\\\""; break;
+        case '\b': out += "\\b";  break;
+        case '\f': out += "\\f";  break;
+        case '\n': out += "\\n";  break;
+        case '\r': out += "\\r";  break;
+        case '\t': out += "\\t";  break;
+        default:
+            if (c < 0x20) { _snprintf_s(b, _countof(b), _TRUNCATE, "\\u%04x", c); out += b; }
+            else out += (char)c;
+        }
+    }
+    return out;
+}
+static bool VPGDirWritable(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    const std::wstring probe = dir + L"\\.pl_wtest";
+    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    DeleteFileW(probe.c_str());
+    return true;
+}
+// Aspect-preserving, even-rounded target dims (cap 1920x1080). A 3840x2160
+// source yields exactly 1920x1080 - the P1-validated command.
+static void VPGTargetDims(int w, int h, int* tw, int* th) {
+    const int kW = 1920, kH = 1080;
+    double s = 1.0;
+    if (w > kW) s = (double)kW / (double)w;
+    if (h > kH) s = (s < (double)kH / (double)h) ? s : (double)kH / (double)h;
+    int a = (int)std::floor((double)w * s + 0.5);
+    int b = (int)std::floor((double)h * s + 0.5);
+    a &= ~1; b &= ~1;
+    if (a < 16) a = 16;
+    if (b < 16) b = 16;
+    *tw = a; *th = b;
+}
+static std::wstring VPGQuote(const std::wstring& p) {
+    return L"\"" + p + L"\"";
+}
+static std::wstring VPGBuildCommand(const std::wstring& exe,
+                                    const std::string& backend,
+                                    const std::wstring& src,
+                                    const std::wstring& out,
+                                    int tw, int th,
+                                    std::wstring* argsOut) {
+    std::wstring args;
+    if (backend == "ffmpeg") {
+        wchar_t vf[64];
+        _snwprintf_s(vf, _countof(vf), _TRUNCATE, L"scale=%d:%d", tw, th);
+        args = L"-y -i " + VPGQuote(src) + L" -vf " + VPGQuote(vf) +
+               L" -c:v libx264 -preset veryfast -crf 23 -g 60 -vsync 0 -c:a copy " +
+               VPGQuote(out);
+    } else {
+        // qsvencc / nvenc: byte-for-byte the P1 validated argv (order included).
+        wchar_t res[32];
+        _snwprintf_s(res, _countof(res), _TRUNCATE, L"%dx%d", tw, th);
+        args = L"--avhw -i " + VPGQuote(src) + L" -o " + VPGQuote(out) +
+               L" -c h264 --gop-len 60 --cqp 32 --output-res " + res +
+               L" --audio-copy";
+    }
+    if (argsOut) *argsOut = args;
+    return VPGQuote(exe) + L" " + args;
+}
+// Stop-aware process runner. The encoder child is killed when the host is
+// shutting down so UninitializePlugin's join cannot stall for minutes.
+static DWORD VPGRunProcess(const std::wstring& cmd, DWORD timeoutMs, bool* stopped) {
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    std::wstring c = cmd;
+    if (!CreateProcessW(nullptr, c.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi))
+        return 0xFFFFFFFFu;
+    DWORD exit = 0xFFFFFFFFu;
+    DWORD waited = 0;
+    for (;;) {
+        const DWORD w = WaitForSingleObject(pi.hProcess, 500);
+        if (w == WAIT_OBJECT_0) {
+            GetExitCodeProcess(pi.hProcess, &exit);
+            break;
+        }
+        if (g_vpg_stop.load()) {
+            TerminateProcess(pi.hProcess, (UINT)-1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            GetExitCodeProcess(pi.hProcess, &exit);
+            if (stopped) *stopped = true;
+            break;
+        }
+        waited += 500;
+        if (timeoutMs && waited >= timeoutMs) {
+            TerminateProcess(pi.hProcess, (UINT)-1);
+            WaitForSingleObject(pi.hProcess, 5000);
+            GetExitCodeProcess(pi.hProcess, &exit);
+            break;
+        }
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return exit;
+}
+
+// Runs inside call_edit_section_param(): one scene. Collects every
+// 動画ファイル object (file path + 標準描画 拡大率) - handles are NOT cached,
+// stage 2 will re-find by (layer, start frame) like VPApplyThunk does.
+struct VPGScanReq {
+    std::vector<VPGObjectRec> recs;
+    int found = 0;
+};
+static void VPGScanThunk(void* p, EDIT_SECTION* e) {
+    VPGScanReq* r = static_cast<VPGScanReq*>(p);
+    if (!e || !r || !e->find_object) return;
+    EDIT_INFO info{};
+    if (g_edit && g_edit->get_edit_info) g_edit->get_edit_info(&info, sizeof(info));
+    if (g_vpg_project.empty()) {
+        LPCWSTR raw = VPGetProjectPathRaw(e);
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        if (g_vpg_project.empty() && raw) g_vpg_project = raw;
+    }
+    const int maxLayer = std::min(std::max(info.layer_max, 0), 199);
+    const int maxFrame = std::min(std::max(info.frame_max, 0), 19999);
+    for (int layer = 0; layer <= maxLayer; ++layer) {
+        ForEachObjectOnLayer(e, layer, maxFrame, [&](OBJECT_HANDLE o) {
+            EFFECT_HANDLE list[64] = {};
+            const int n = e->get_effect_list ? e->get_effect_list(o, list, 64) : 0;
+            std::string file, scale;
+            for (int i = 0; i < n; ++i) {
+                const std::wstring nm = CopyEffectName(e, list[i]);
+                if (nm == L"動画ファイル") {
+                    if (file.empty()) file = CopyItem(e, list[i], L"ファイル");
+                } else if (nm == L"標準描画") {
+                    if (scale.empty()) scale = CopyItem(e, list[i], L"拡大率");
+                }
+            }
+            if (file.empty() || !VPGIsVideoPath(file)) return;
+            int start = 0;
+            if (e->get_object_layer_frame) {
+                const OBJECT_LAYER_FRAME lf = e->get_object_layer_frame(o);
+                start = lf.start;
+            }
+            VPGObjectRec rec;
+            rec.scene = info.scene_id;
+            rec.layer = layer;
+            rec.frame = start;
+            rec.file = file;
+            rec.scale = scale;
+            r->recs.push_back(rec);
+        });
+    }
+    r->found = (int)r->recs.size();
+    LogF(L"VPG[scan]: scene=%d found=%d", info.scene_id, r->found);
+}
+
+// Shared tail of both scan paths: dedupe sources (case-insensitive on the
+// resolved absolute path) and spawn the worker.
+static int VPGFinishScanAndStartWorker(const ULONGLONG t0) {
+    {
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        std::unordered_map<std::wstring, int> idx;
+        for (auto& rec : g_vpg_objects) {
+            const std::wstring w = VPGResolveSourceWide(rec.file, g_vpg_project);
+            if (w.empty()) continue;               // unresolvable: stage 1 skips
+            std::wstring key = w;
+            for (wchar_t& c : key) c = (wchar_t)towlower(c);
+            auto it = idx.find(key);
+            if (it == idx.end()) {
+                idx[key] = (int)g_vpg_sources.size();
+                g_vpg_sources.push_back(rec.file);
+            }
+            rec.srcIdx = idx[key];
+        }
+    }
+    const size_t unique = [&]() {
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        return g_vpg_sources.size();
+    }();
+    LogF(L"VPG[scan]: done objects=%u uniqueSources=%u project=%s dur=%ums",
+         (unsigned)g_vpg_objects.size(), (unsigned)unique,
+         g_vpg_project.empty() ? L"(unsaved)" : g_vpg_project.c_str(),
+         (unsigned)(GetTickCount64() - t0));
+    if (g_vpg_sources.empty()) {
+        g_vpg_running.store(false);
+        Log(L"VPG: no video sources found, nothing to do");
+        return 0;
+    }
+    g_vpg_stop.store(false);
+    if (g_vpg_thread.joinable()) g_vpg_thread.join();
+    g_vpg_thread = std::thread(&VPGWorker);
+    return (int)unique;
+}
+
+// Whole-project entry (UI thread, outside any edit callback). Scene walk
+// mirrors VPForAllScenes()/ConvertAllScenes().
+static int RunVideoProxyGenerate() {
+    if (!OnHostUiThread()) return -3;
+    bool expected = false;
+    if (!g_vpg_running.compare_exchange_strong(expected, true)) {
+        Log(L"VPG: already running, request ignored");
+        return -6;
+    }
+    if (!g_edit || !g_edit->call_edit_section_param) { g_vpg_running.store(false); return -2; }
+    if (g_edit->get_edit_state &&
+        g_edit->get_edit_state() != EDIT_HANDLE::EDIT_STATE_EDIT) {
+        // The host may still be LOADING the project when a headless marker
+        // run dispatches this. Retry from the UI-thread timer (1 s cadence,
+        // max 30) instead of touching host state off the UI thread.
+        g_vpg_running.store(false);
+        if (g_vpg_retries < 30 && g_timer_hwnd && IsWindow(g_timer_hwnd)) {
+            ++g_vpg_retries;
+            LogF(L"VPG: host not in edit state (state=%d), retry %d/30 in 1s",
+                 g_edit->get_edit_state(), g_vpg_retries.load());
+            SetTimer(g_timer_hwnd, 2, 1000, nullptr);
+        } else {
+            Log(L"VPG: host not in edit state, generate skipped (retries exhausted)");
+        }
+        return -4;
+    }
+    g_vpg_retries.store(0);
+    if (g_in_all_scenes.load()) { g_vpg_running.store(false); return -5; }
+    const ULONGLONG t0 = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        g_vpg_objects.clear();
+        g_vpg_sources.clear();
+        g_vpg_project.clear();
+    }
+    AllScenesGuard guard;
+    EDIT_INFO info{};
+    if (g_edit->get_edit_info) g_edit->get_edit_info(&info, sizeof(info));
+    const int original = info.scene_id;
+    SceneIdList scenes;
+    if (g_edit->enum_scene_name) g_edit->enum_scene_name(&scenes, &EnumSceneCb);
+    std::vector<int> ids;
+    ids.push_back(original);
+    if (g_edit->select_scene)
+        for (int id : scenes.ids) if (id != original) ids.push_back(id);
+    int total = 0, failed = 0;
+    for (int id : ids) {
+        if (id != original && g_edit->select_scene && !g_edit->select_scene(id)) {
+            ++failed; continue;
+        }
+        VPGScanReq req;
+        if (!CallEditSection(&req, &VPGScanThunk)) { ++failed; continue; }
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        g_vpg_objects.insert(g_vpg_objects.end(), req.recs.begin(), req.recs.end());
+        total += req.found;
+    }
+    if (g_edit->select_scene && original >= 0 && ids.size() > 1)
+        g_edit->select_scene(original);
+    LogF(L"VPG[scan]: all-scenes found=%d sceneFail=%d scenes=%u",
+         total, failed, (unsigned)ids.size());
+    return VPGFinishScanAndStartWorker(t0);
+}
+
+// The worker: file/process I/O ONLY (no SDK calls - off the UI thread).
+static void VPGWorker() {
+    const ULONGLONG t0 = GetTickCount64();
+    std::vector<VPGObjectRec> objs;
+    std::vector<std::string> srcs;
+    std::wstring project;
+    {
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        objs = g_vpg_objects;
+        srcs = g_vpg_sources;
+        project = g_vpg_project;
+    }
+    const std::string pref = ReadEncoderPref();
+    std::vector<VPGSourceRec> results(srcs.size());
+    int ok = 0, reuse = 0, failed = 0, skipped = 0;
+    for (size_t i = 0; i < srcs.size(); ++i) {
+        if (g_vpg_stop.load()) break;
+        VPGSourceRec& r = results[i];
+        r.path = srcs[i];
+        r.backend = pref;
+        r.resolved = VPGResolveSourceWide(r.path, project);
+        if (!VPGFileExists(r.resolved)) {
+            r.status = VPG_FAIL; r.err = "source not found";
+            LogF(L"VPG[transcode]: FAILED src=%hs reason=source not found",
+                 r.path.c_str());
+            ++failed; continue;
+        }
+        if (!VPGMp4ProbeSize(r.resolved, &r.ow, &r.oh)) {
+            r.status = VPG_FAIL; r.err = "size probe failed";
+            LogF(L"VPG[transcode]: FAILED src=%hs reason=size probe failed",
+                 r.path.c_str());
+            ++failed; continue;
+        }
+        int tw = 0, th = 0;
+        VPGTargetDims(r.ow, r.oh, &tw, &th);
+        if (tw == r.ow && th == r.oh) {
+            r.status = VPG_SKIP;
+            LogF(L"VPG[transcode]: skip src=%hs already %dx%d (at/below proxy res)",
+                 r.path.c_str(), r.ow, r.oh);
+            ++skipped; continue;
+        }
+        if (pref == "custom") {
+            r.status = VPG_FAIL;
+            r.err = "custom backend not supported in-plugin; set proxy-encoder.txt "
+                    "to auto/qsvencc/nvenc/ffmpeg or use Tools/make_video_proxy.py";
+            LogF(L"VPG[transcode]: FAILED src=%hs reason=custom backend (no template UI yet)",
+                 r.path.c_str());
+            ++failed; continue;
+        }
+        std::wstring exe;
+        if (!FindEncoderExe(pref, &exe)) {
+            r.status = VPG_FAIL; r.err = "encoder not found";
+            LogF(L"VPG[transcode]: FAILED src=%hs reason=encoder %hs not found",
+                 r.path.c_str(), pref.c_str());
+            ++failed; continue;
+        }
+        // Output next to the source (P1 naming). If that directory is not
+        // writable, fall back to <project dir>\ProxyLayerProxy\.
+        std::wstring dir = VPGDirName(r.resolved);
+        if (!VPGDirWritable(dir)) {
+            const size_t s = project.find_last_of(L"\\/");
+            std::wstring fb = (s != std::wstring::npos)
+                ? project.substr(0, s) + L"\\ProxyLayerProxy" : L"";
+            DWORD ferr = 0;
+            if (fb.empty() || !TryMakeWritableDir(fb, &ferr)) {
+                r.status = VPG_FAIL; r.err = "output dir not writable";
+                LogF(L"VPG[transcode]: FAILED src=%hs reason=output dir not writable (err=%u)",
+                     r.path.c_str(), ferr);
+                ++failed; continue;
+            }
+            LogF(L"VPG[transcode]: source dir not writable, fallback=%s", fb.c_str());
+            dir = fb;
+        }
+        const std::wstring stem = VPGStemName(r.resolved);
+        r.proxy = dir + L"\\" + stem + L".proxy.mp4";
+        r.sidecar = dir + L"\\" + stem + L".plv.json";
+        // Idempotency: an existing valid pair is reused (no re-encode).
+        if (VPGFileExists(r.proxy) && VPGFileExists(r.sidecar) &&
+            VPGMp4ProbeSize(r.proxy, &r.pw, &r.ph)) {
+            r.status = VPG_REUSE;
+            r.ratio = (r.pw > 0) ? std::round((double)r.ow / (double)r.pw * 1e6) / 1e6 : 2.0;
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(r.proxy.c_str(), GetFileExInfoStandard, &fad))
+                r.bytes = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+            LogF(L"VPG[transcode]: reuse proxy=%s (%dx%d, ratio=%.6g)",
+                 r.proxy.c_str(), r.pw, r.ph, r.ratio);
+            ++reuse; continue;
+        }
+        std::wstring args;
+        const std::wstring cmd = VPGBuildCommand(exe, pref, r.resolved, r.proxy,
+                                                 tw, th, &args);
+        r.encoderArgs = WideToUtf8(args.c_str());
+        const ULONGLONG ts = GetTickCount64();
+        LogF(L"VPG[transcode]: [%u/%u] start src=%s target=%dx%d backend=%hs exe=%s",
+             (unsigned)(i + 1), (unsigned)srcs.size(), r.resolved.c_str(),
+             tw, th, pref.c_str(), exe.c_str());
+        bool stopped = false;
+        const DWORD exit = VPGRunProcess(cmd, 3600000, &stopped);
+        r.durMs = (DWORD)(GetTickCount64() - ts);
+        if (stopped) { r.status = VPG_FAIL; r.err = "aborted (host shutdown)"; break; }
+        if (exit != 0 || !VPGFileExists(r.proxy)) {
+            r.status = VPG_FAIL;
+            r.err = "transcode failed";
+            LogF(L"VPG[transcode]: FAILED src=%s exit=%u dur=%ums file=%d",
+                 r.resolved.c_str(), exit, r.durMs,
+                 (int)VPGFileExists(r.proxy));
+            ++failed; continue;
+        }
+        if (!VPGMp4ProbeSize(r.proxy, &r.pw, &r.ph)) {
+            r.status = VPG_FAIL; r.err = "proxy size probe failed";
+            LogF(L"VPG[transcode]: FAILED src=%s reason=proxy size probe failed",
+                 r.resolved.c_str());
+            ++failed; continue;
+        }
+        WIN32_FILE_ATTRIBUTE_DATA fad{};
+        if (GetFileAttributesExW(r.proxy.c_str(), GetFileExInfoStandard, &fad))
+            r.bytes = ((unsigned long long)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
+        r.ratio = (r.pw > 0) ? std::round((double)r.ow / (double)r.pw * 1e6) / 1e6 : 2.0;
+        r.fingerprint = VPGFingerprint24(r.resolved);
+        // P1-compatible sidecar (same fields; load_side() requires original /
+        // proxy / scale_ratio). Written AFTER the transcode succeeded.
+        {
+            char ratio[32];
+            _snprintf_s(ratio, _countof(ratio), _TRUNCATE, "%.6g", r.ratio);
+            std::string j;
+            j += "{\n";
+            j += "  \"version\": 1,\n";
+            j += "  \"original\": \"" + VPGJsonEscape(WideToUtf8(r.resolved.c_str())) + "\",\n";
+            j += "  \"proxy\": \"" + VPGJsonEscape(WideToUtf8(r.proxy.c_str())) + "\",\n";
+            j += "  \"original_size\": [" + std::to_string(r.ow) + ", " + std::to_string(r.oh) + "],\n";
+            j += "  \"proxy_size\": [" + std::to_string(r.pw) + ", " + std::to_string(r.ph) + "],\n";
+            j += "  \"scale_ratio\": " + std::string(ratio) + ",\n";
+            j += "  \"original_fingerprint\": \"" + r.fingerprint + "\",\n";
+            j += "  \"proxy_bytes\": " + std::to_string(r.bytes) + ",\n";
+            j += "  \"encoder_backend\": \"" + r.backend + "\",\n";
+            j += "  \"encoder\": \"" + VPGJsonEscape(r.encoderArgs) + "\",\n";
+            j += "  \"export_gate\": \"Use the EXPORT project (original media + "
+                 "original scale). AviUtl2 forbids EDIT_SECTION writes during "
+                 "output, so an automatic in-process switch is a P2 item.\"\n";
+            j += "}\n";
+            if (!VPGWriteFileUtf8(r.sidecar, j)) {
+                r.status = VPG_FAIL; r.err = "sidecar write failed";
+                LogF(L"VPG[transcode]: FAILED src=%s reason=sidecar write failed",
+                     r.resolved.c_str());
+                ++failed; continue;
+            }
+        }
+        r.status = VPG_OK;
+        ++ok;
+        LogF(L"VPG[transcode]: [%u/%u] done exit=%u dur=%ums proxy=%s bytes=%llu "
+             L"(%dx%d -> %dx%d, ratio=%.6g)",
+             (unsigned)(i + 1), (unsigned)srcs.size(), exit, r.durMs,
+             r.proxy.c_str(), r.bytes, r.ow, r.oh, r.pw, r.ph, r.ratio);
+    }
+    if (!g_vpg_stop.load())
+        VPGWriteMapFile(project, objs, results);
+    else
+        Log(L"VPG: aborted - map not written");
+    LogF(L"VPG[done]: sources=%u ok=%d reuse=%d skipped=%d failed=%d dur=%ums",
+         (unsigned)srcs.size(), ok, reuse, skipped, failed,
+         (unsigned)(GetTickCount64() - t0));
+    g_vpg_running.store(false);
+}
+
+// Menu callback (runs INSIDE an edit lock): defer like OnMenuAutoProxy.
+// Fallback without a timer window: scan the current scene directly here and
+// spawn the worker - the worker does no SDK calls, so the lock is not an issue.
+static void OnMenuVPGen(EDIT_SECTION* e) {
+    if (g_vpg_running.load()) { Log(L"VPG[menu]: already running"); return; }
+    if (g_timer_hwnd && IsWindow(g_timer_hwnd)) {
+        PostMessageW(g_timer_hwnd, kMsgVPGAll, 1, 0);
+        Log(L"VPG[menu]: generate queued (all scenes)");
+        return;
+    }
+    const ULONGLONG t0 = GetTickCount64();
+    g_vpg_running.store(true);
+    {
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        g_vpg_objects.clear();
+        g_vpg_sources.clear();
+        g_vpg_project.clear();
+    }
+    VPGScanReq req;
+    VPGScanThunk(&req, e);                 // direct: we already own an EDIT_SECTION
+    {
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        g_vpg_objects = req.recs;
+    }
+    Log(L"VPG[menu]: no timer window, current-scene fallback used");
+    VPGFinishScanAndStartWorker(t0);
+}
+
+// TEST ONLY: headless dispatch through the timer window (marker gated).
+static void VPGTestWorker() {
+    for (int i = 0; i < 300 && !g_watch_stop.load(); ++i) {
+        if (g_timer_hwnd && IsWindow(g_timer_hwnd)) break;
+        Sleep(100);
+    }
+    if (g_watch_stop.load() || !g_timer_hwnd || !IsWindow(g_timer_hwnd)) return;
+    // NO host API from this thread: real-host crash 2026-11-27 19:05 (WER
+    // c0000005 @ aviutl2.exe+0x21db30) proved get_edit_state() crashes when
+    // called off the UI thread while the host is still loading plugins -
+    // same class of bug as the call_edit_section_param crash (+0x215c50).
+    // The host parses the command line and loads the project ~10 s after the
+    // pump starts, so wait for the OnProjectLoad tick, then let the project
+    // settle (media open + first render) before dispatching.
+    for (int i = 0; i < 1200 && !g_watch_stop.load(); ++i) {
+        if (g_vpg_project_load_tick.load() != 0) break;
+        Sleep(100);
+    }
+    if (g_watch_stop.load()) return;
+    for (int i = 0; i < 50 && !g_watch_stop.load(); ++i) Sleep(100);
+    if (g_watch_stop.load() || !IsWindow(g_timer_hwnd)) return;
+    PostMessageW(g_timer_hwnd, kMsgVPGAll, 1, 0);
+    Log(L"VPG[test]: generate pass dispatched (marker, after project load)");
+}
+// stage 3 will read this map instead of the (host-dropped) project metadata.
+static void VPGWriteMapFile(const std::wstring& project,
+                            const std::vector<VPGObjectRec>& objs,
+                            const std::vector<VPGSourceRec>& results) {
+    if (project.empty()) {
+        Log(L"VPG[map]: project path unknown (unsaved) - map not written");
+        return;
+    }
+    const std::wstring mp = VPGMapFileFor(project);
+    if (mp.empty()) return;
+    std::string t;
+    t += "#ProxyLayer video-proxy map v1\n";
+    t += "#project=" + WideToUtf8(project.c_str()) + "\n";
+    t += "#created=" + std::to_string(GetTickCount64()) + "\n";
+    for (const VPGSourceRec& r : results) {
+        if (r.status != VPG_OK && r.status != VPG_REUSE) continue;
+        t += "src\t" + r.path + "\t" + WideToUtf8(r.proxy.c_str()) + "\t" +
+             WideToUtf8(r.sidecar.c_str()) + "\t" + std::to_string(r.ow) + "x" +
+             std::to_string(r.oh) + "\t" + std::to_string(r.pw) + "x" +
+             std::to_string(r.ph) + "\t" + r.backend + "\t" +
+             (r.status == VPG_OK ? "ok" : "reuse") + "\n";
+    }
+    for (const VPGObjectRec& o : objs) {
+        if (o.srcIdx < 0 || o.srcIdx >= (int)results.size()) continue;
+        const VPGSourceRec& r = results[o.srcIdx];
+        if (r.status != VPG_OK && r.status != VPG_REUSE) continue;
+        t += "obj\t" + std::to_string(o.scene) + "\t" + std::to_string(o.layer) +
+             "\t" + std::to_string(o.frame) + "\t" + o.file + "\t" + o.scale + "\n";
+    }
+    if (VPGWriteFileUtf8(mp, t))
+        LogF(L"VPG[map]: written %s (%u bytes)", mp.c_str(), (unsigned)t.size());
+    else
+        LogF(L"VPG[map]: FAILED to write %s", mp.c_str());
 }
 
 static const wchar_t* kPanelClass = L"ProxyLayerSettings";
@@ -2352,6 +3190,11 @@ extern "C" __declspec(dllexport) bool InitializePlugin(DWORD version) {
 extern "C" __declspec(dllexport) void UninitializePlugin() {
     g_vp_export_stop.store(true);
     if (g_vp_export_thread.joinable()) g_vp_export_thread.join();
+    // P3-2 stage 1: the transcode worker honours the stop flag between and
+    // during encoder runs (child process terminated), so this join is bounded.
+    g_vpg_stop.store(true);
+    if (g_vpg_test_thread.joinable()) g_vpg_test_thread.join();
+    if (g_vpg_thread.joinable()) g_vpg_thread.join();
     VideoProxyRemoveHooks();
     PerfFlush("EXIT");        // never lose the last (short) telemetry window
     g_watch_stop.store(true);
@@ -2414,18 +3257,20 @@ extern "C" __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
     // the object right-click menu. '\' creates a submenu.
     // register_*_menu() may keep the pointer, so store the translated strings
     // in process-lifetime buffers rather than passing a temporary.
-    static std::wstring m[6];
+    static std::wstring m[7];
     m[0] = L"ProxyLayer\\" + T(L"menu.auto", L"自動プロキシ (ON/OFF)");
     m[1] = L"ProxyLayer\\" + T(L"menu.settings", L"設定ウィンドウ (表示/非表示)");
     m[2] = L"ProxyLayer\\" + T(L"menu.keepall", L"全レイヤーを元画像に維持");
     m[3] = L"ProxyLayer\\" + T(L"menu.restore", L"プロキシを全て復元");
     m[4] = m[0];
     m[5] = T(L"title", L"ProxyLayer 自動プロキシ");
+    m[6] = L"ProxyLayer\\" + T(L"menu.vpgen", L"動画プロキシを生成（この工程）");
     if (host->register_edit_menu) {
         host->register_edit_menu(m[0].c_str(), &OnMenuAutoProxy);
         host->register_edit_menu(m[1].c_str(), &OnMenuPanel);
         host->register_edit_menu(m[2].c_str(), &OnMenuKeepAll);
         host->register_edit_menu(m[3].c_str(), &OnMenuRestoreAll);
+        host->register_edit_menu(m[6].c_str(), &OnMenuVPGen);
     }
     if (host->register_object_menu)
         host->register_object_menu(m[4].c_str(), &OnMenuAutoProxy);
@@ -2474,6 +3319,13 @@ extern "C" __declspec(dllexport) void RegisterPlugin(HOST_APP_TABLE* host) {
         g_vp_export_stop.store(false);
         g_vp_export_thread = std::thread(&VPExportWorker);
         Log(L"VideoProxy[test]: marker found - headless export worker armed");
+    }
+    // P3-2 stage 1 test marker: dispatch the generate pass once, headless.
+    const std::wstring vgm = PluginDataFile(L"proxy-vpgen.on");
+    if (!vgm.empty() &&
+        GetFileAttributesW(vgm.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        g_vpg_test_thread = std::thread(&VPGTestWorker);
+        Log(L"VPG[test]: marker found - generate pass armed");
     }
 }
 
