@@ -212,8 +212,11 @@ sidecar `.plv.json` 新增 `encoder_backend` 与 `encoder_command` 字段，
   在装有这些工具的机器上仍需各跑一次 `transcode` + `convert` + 预览 A/B。
 - ffmpeg 的 VFR / 音轨拷贝行为、NVEncC 的选项兼容性均属**推定**，以实跑为准。
 - 插件内生成 + 在线改工程已集成（P3-2 阶段 1+2+3，§3.2），端到端真机验证
-  通过（2026-11-28，双变体导出 SHA256 `1512727C…FF60` 逐字节一致）。
+  通过（2026-11-28，双变体导出 SHA256 `1512727C…FF60` 逐字节一致）；
+  批量 16 对象 + 每对象硬链接 fanout + 120 s 取消回滚已于 2026-11-29
+  真机验证（`docs/VIDEO_PROXY.md` §10）。
 - P3-2 阶段 1 改动了 `src/ProxyLayer.cpp`（新增 VPG 块）、三份语言包
   （新增 `menu.vpgen`）、`tools/check_aul2.py`（17 键）；图片代理路径、
   A′ 导出硬闸与 ini 未改；用户工程与 `IMG_2329.MOV` 全程只读。
-  多源/多场景批量转码未实测（目前 1 源 1 场景验证）。
+  批量已实测至 16 对象 / 1 源（硬链接 fanout，2026-11-29，
+  `docs/VIDEO_PROXY.md` §10.3）；32 源 308 对象级未测。

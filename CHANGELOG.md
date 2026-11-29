@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased — B 线（批量硬链接 fanout + 重入漏洞修复 + 回滚真机验证）
+
+对 v0.3.9 的加固：批量对象性能（P1 实测共享单代理文件慢 ~30%）、
+重复点击菜单的重入安全、以及取消导出的 120 s 回滚路径真机验证。
+
+### 新增
+
+- **每对象独立代理路径（hardlink fanout）**：转码 worker 为每个对象创建
+  `<stem>.proxy-NN.mp4` NTFS 硬链接（与 canonical 同一 inode，物理单份；
+  16 对象实测 link count 17），失败时回退 canonical 并记录日志。
+  obj 行新增第 7 列（每对象代理路径），解析器向后兼容 5/7 列。
+- **映射文件合并语义（重入漏洞修复）**：转换过的工程再点「生成视频代理」
+  时，已代理对象被 skip 分支跳过、不产生新行——旧版会把 map 覆盖成空表，
+  F9 硬闸随之失效（导出静默用代理）。现在按 (scene, layer, frame) 键
+  **携带旧 obj/src 行**，map 不再被清空。离线 harness 三场景验证
+  （全 skip 保留 / 混合场景同源多对象携带 / fanout 列读回优先）。
+- `VPGWriteMapFile` 日志增加 `carried=N`。
+
+### 真机验证（2026-11-29，三轮，DLL 每轮逐字节恢复 `19CB4078…A57E`）
+
+- **B1（16 对象批量，v0.3.9 代码）**：`found=16 uniqueSources=1`、
+  `VPG[apply]: done recs=16 changed=16 verified=16 mismatch=0`、
+  F9 `restore verified=16 mismatch=0`、输出结束 `re-apply verified=16`、
+  双变体导出 **BYTE-IDENTICAL**（SHA256 `1512727C…FF60`，与历史基线一致）。
+- **B2（fanout，16 对象）**：`seed.proxy-00..15.mp4` 全部创建
+  （30,287,891 B ×16，硬链接数 17），map obj 行携带每对象路径（3451 B），
+  apply/restore/re-apply 读写长度 89（独立路径）全部 `verified=16 mismatch=0`，
+  导出仍 **BYTE-IDENTICAL**。
+- **B3（120 s 取消回滚）**：F9 还原 → ESC 取消 → 精确 120 s 后
+  `no output within 120s -> rolling back` → `rolled back 1 object(s)`；
+  第二次 F9 `F9 gate restored 1 object(s) in 0 ms`（硬闸重新武装）。
+- 离线 merge harness：`host-test/p3-probe/vpg_merge_test.cpp`
+  （`gen_merge_harness.py` 按大括号配平从源码原样提取）。
+
 ## v0.3.9 — 2026-11-29（P3-2：插件内生成视频代理 + 在线改工程 + 导出硬闸闭环）
 
 菜单命令「生成视频代理（当前工程）」一键完成：全场景扫描 → 后台转码 →

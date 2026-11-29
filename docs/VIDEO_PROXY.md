@@ -432,3 +432,69 @@ A′ 走「导出时读原文件」，下列问题在**导出路径**上自动�
 - 映射文件是插件私有数据：删除它（或换机器）后，在线转换过的工程在 F9 时
   `meta=projecttext recs=0` → no-op → 导出会用代理（预览态保存的工程才有
   此风险；正常导出态工程不受影响）。后续可考虑把映射并入 sidecar 目录。
+
+---
+
+## 10. B 线加固（2026-11-29）：批量 fanout + 重入修复 + 120 s 回滚
+
+### 10.1 每对象硬链接 fanout
+
+P1 实测：多个对象共享一个代理路径会让宿主串行化 per-file 解码器
+（32 对象场景慢约 30%）。B2 起，转码 worker 为每个对象创建
+`<stem>.proxy-NN.mp4` NTFS 硬链接（与 canonical 同 inode，物理单份）：
+
+- 16 对象实测：`seed.proxy-00..15.mp4` 各 30,287,891 B，link count 17
+  （16 fanout + 1 canonical）；mtime 继承 canonical（硬链接特性）；
+- NN 按 canonical 分配、扫描顺序决定 → 重跑同名；
+- 硬链接创建失败 → 回退 canonical 路径并记录（`VPG[fanout]` 日志）；
+- 映射 obj 行第 7 列 = 每对象路径，`VPGReadMapFile` 优先采用
+  （文件仍存在时），否则回退 src 行 canonical —— 同时兼容 5 列旧格式。
+
+### 10.2 重入漏洞与合并语义
+
+v0.3.9 的一个真实漏洞：转换过的工程再点「生成视频代理」→ 已代理对象被
+skip 分支跳过（分辨率已 ≤ 代理档）→ `ok+reuse=0` → 但 map 会被**空内容
+覆盖** → F9 硬闸 `found=0` no-op → 之后导出静默使用代理（画质损失）。
+
+修复：`VPGWriteMapFile` 改为**合并写入** —— 按 (scene, layer, frame) 键
+携带旧 obj 行与其 src 行（`carried=N` 日志）。离线 harness 三场景
+（`vpg_merge_test.cpp`，函数按大括号配平从源码原样提取）：
+
+| 场景 | 结果 |
+| --- | --- |
+| S1 全新写入（1 src + 2 obj，fanout 列） | obj 行 7 列、读回 `proxyFile=seed.proxy-00.mp4`、`proxyScale=100.000` |
+| S2 双击模拟（全 skip，fresh 为空） | `carried=2`，src/obj 行完整保留 |
+| S3 混合（1 fresh + 1 旧同源对象行） | `recs=2, carried=1` —— 修复了初版的文件级抑制误杀同源多对象行的问题 |
+
+### 10.3 B1/B2 批量真机（16 对象，1 场景）
+
+| 指标 | B1（v0.3.9 代码） | B2（fanout 代码） |
+| --- | --- | --- |
+| scan | `found=16 uniqueSources=1`（0 ms） | 同 |
+| 转码 | reuse 94 ms | reuse 63 ms |
+| apply | `verified=16 mismatch=0`（0 ms） | 同，读写长度 89（独立路径） |
+| F9 还原 | `verified=16`（15 ms） | 同 |
+| re-apply | `verified=16` | 同（wroteLen=89） |
+| 双变体导出 | BYTE-IDENTICAL `1512727C…FF60` | BYTE-IDENTICAL 同哈希 |
+
+### 10.4 B3：120 s 取消回滚（交接文档未做项 3，首次真机验证）
+
+F9 还原 → ESC 取消导出对话框（不触发输出）→ 120 s 后周期 tick 触发：
+
+```
+VideoProxy[export]: no output within 120s -> rolling back
+VideoProxy[apply]: re-apply verified=1 mismatch=0 changed=1
+VideoProxy[export]: rolled back 1 object(s)
+（第二次 F9）
+VideoProxy[export]: F9 gate restored 1 object(s) in 0 ms
+```
+
+回滚切回代理态且硬闸重新武装；宿主全程存活。
+
+### 10.5 仍未做
+
+- aps.aup2 级别批量（32 源 308 对象）未实测（用户工程只读）；
+- NVEncC / ffmpeg / custom 在插件内未实跑；
+- 只读源目录的 `<工程目录>\ProxyLayerProxy\` 回退未真机触发；
+- 真机双击重入场景由 harness 覆盖（真机未重复派发两次生成）；
+- map 为插件私有数据：删除后在线转换的工程 F9 退化为 no-op（§9.4）。

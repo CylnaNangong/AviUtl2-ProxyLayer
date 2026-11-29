@@ -2216,6 +2216,9 @@ struct VPGObjectRec {
     int scene = 0, layer = 0, frame = 0;
     std::string file;      // 動画ファイル ファイル value (UTF-8, as in project)
     std::string scale;     // 標準描画 拡大率 value (UTF-8, may be empty)
+    std::string proxyFile; // per-object proxy path (hardlink fanout; P1 measured
+                           // ~30% preview slowdown when many objects share one
+                           // proxy file - the host serializes its per-file decoder)
     int srcIdx = -1;
 };
 enum { VPG_PENDING = 0, VPG_OK = 1, VPG_REUSE = 2, VPG_SKIP = 3, VPG_FAIL = 4 };
@@ -2690,6 +2693,34 @@ static void VPGWorker() {
              (unsigned)(i + 1), (unsigned)srcs.size(), exit, r.durMs,
              r.proxy.c_str(), r.bytes, r.ow, r.oh, r.pw, r.ph, r.ratio);
     }
+    // Per-object hardlink fanout (P1 pattern): each object gets its own
+    // <stem>.proxy-NN.mp4 NTFS hardlink of the canonical proxy, next to it.
+    // NN is assigned per canonical proxy in scan order, so a re-run yields the
+    // same names. On any failure the object falls back to the canonical path.
+    {
+        std::unordered_map<std::wstring, int> fan;
+        for (auto& o : objs) {
+            if (o.srcIdx < 0 || o.srcIdx >= (int)results.size()) continue;
+            const VPGSourceRec& s = results[o.srcIdx];
+            if (s.status != VPG_OK && s.status != VPG_REUSE) continue;
+            o.proxyFile = WideToUtf8(s.proxy.c_str());
+            const int nn = fan[s.proxy]++;
+            const std::wstring stemO = VPGStemName(s.resolved);
+            wchar_t nb[96];
+            _snwprintf_s(nb, _countof(nb), _TRUNCATE, L"%s.proxy-%02d.mp4",
+                         stemO.c_str(), nn);
+            const std::wstring dst = VPGDirName(s.proxy) + L"\\" + nb;
+            if (VPGFileExists(dst)) DeleteFileW(dst.c_str());
+            if (CreateHardLinkW(dst.c_str(), s.proxy.c_str(), nullptr)) {
+                o.proxyFile = WideToUtf8(dst.c_str());
+            } else {
+                LogF(L"VPG[fanout]: hardlink failed for %s (err=%u) - using canonical",
+                     dst.c_str(), GetLastError());
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_vpg_mu);
+        g_vpg_objects = objs;   // per-object proxy paths for apply + map
+    }
     if (!g_vpg_stop.load())
         VPGWriteMapFile(project, objs, results);
     else
@@ -2757,7 +2788,8 @@ static bool VPGReadMapFile(const std::wstring& project,
     CloseHandle(h);
     struct SrcRow { std::string proxy; int ow = 0, pw = 0; };
     std::unordered_map<std::string, SrcRow> srcs;
-    struct ObjRow { int scene = 0, layer = 0, frame = 0; std::string file, scale; };
+    struct ObjRow { int scene = 0, layer = 0, frame = 0;
+                    std::string file, scale, proxy; };
     std::vector<ObjRow> objs;
     auto SplitTab = [](const std::string& line) {
         std::vector<std::string> f;
@@ -2799,6 +2831,7 @@ static bool VPGReadMapFile(const std::wstring& project,
             o.frame = std::atoi(f[3].c_str());
             o.file = f[4];
             o.scale = f[5];
+            if (f.size() >= 7) o.proxy = f[6];   // per-object fanout path (v2)
             objs.push_back(o);
         }
     }
@@ -2811,7 +2844,12 @@ static bool VPGReadMapFile(const std::wstring& project,
         rec.layer = o.layer;
         rec.frame = o.frame;
         rec.origFile = o.file;
+        // Per-object fanout path when present and still on disk; the src row's
+        // canonical proxy is the fallback (also covers v1 maps without the
+        // proxy column).
         rec.proxyFile = s.proxy;
+        if (!o.proxy.empty() && VPGFileExists(Utf8ToWide(o.proxy.c_str())))
+            rec.proxyFile = o.proxy;
         rec.origScale = o.scale;
         double sc = 0.0;
         if (s.pw > 0 && s.ow > 0 && VPGParseScale(o.scale, &sc)) {
@@ -2927,7 +2965,10 @@ static int RunVideoProxyApply() {
             rec.frame = o.frame;
             rec.origFile = o.file;
             rec.origScale = o.scale;
-            rec.proxyFile = WideToUtf8(s.proxy.c_str());
+            // Prefer the per-object fanout path (worker filled it in); the
+            // canonical proxy is the fallback (e.g. hardlink creation failed).
+            rec.proxyFile = o.proxyFile.empty()
+                ? WideToUtf8(s.proxy.c_str()) : o.proxyFile;
             // proxyScale = origScale x ratio, P1 formatting (%.3f).
             double sc = 0.0;
             if (VPGParseScale(o.scale, &sc) && s.ratio > 0) {
@@ -3030,7 +3071,13 @@ static void VPGTestWorker() {
     PostMessageW(g_timer_hwnd, kMsgVPGAll, 1, 0);
     Log(L"VPG[test]: generate pass dispatched (marker, after project load)");
 }
-// stage 3 will read this map instead of the (host-dropped) project metadata.
+// stage 3 reads this map instead of the (host-dropped) project metadata.
+// MERGE semantics: objects whose ファイル already points at a proxy are
+// skipped by the next scan (already <= proxy resolution) and produce no new
+// rows - carrying their old obj/src lines over verbatim keeps the export gate
+// working after a re-run of the generate command on a converted project.
+// Without the merge, a second menu click would overwrite the map with an
+// empty body and silently degrade the next export to proxy quality.
 static void VPGWriteMapFile(const std::wstring& project,
                             const std::vector<VPGObjectRec>& objs,
                             const std::vector<VPGSourceRec>& results) {
@@ -3040,10 +3087,15 @@ static void VPGWriteMapFile(const std::wstring& project,
     }
     const std::wstring mp = VPGMapFileFor(project);
     if (mp.empty()) return;
+    auto keyOf = [](int scene, int layer, int frame) {
+        return ((long long)scene * 100000 + layer) * 100000 + frame;
+    };
     std::string t;
     t += "#ProxyLayer video-proxy map v1\n";
     t += "#project=" + WideToUtf8(project.c_str()) + "\n";
     t += "#created=" + std::to_string(GetTickCount64()) + "\n";
+    std::unordered_set<long long> freshKeys;
+    std::unordered_set<std::string> carriedSrc;   // dedupe carried src lines
     for (const VPGSourceRec& r : results) {
         if (r.status != VPG_OK && r.status != VPG_REUSE) continue;
         t += "src\t" + r.path + "\t" + WideToUtf8(r.proxy.c_str()) + "\t" +
@@ -3057,10 +3109,70 @@ static void VPGWriteMapFile(const std::wstring& project,
         const VPGSourceRec& r = results[o.srcIdx];
         if (r.status != VPG_OK && r.status != VPG_REUSE) continue;
         t += "obj\t" + std::to_string(o.scene) + "\t" + std::to_string(o.layer) +
-             "\t" + std::to_string(o.frame) + "\t" + o.file + "\t" + o.scale + "\n";
+             "\t" + std::to_string(o.frame) + "\t" + o.file + "\t" + o.scale +
+             "\t" + o.proxyFile + "\n";
+        freshKeys.insert(keyOf(o.scene, o.layer, o.frame));
+    }
+    // Carry over old rows for objects that are already proxied (this scan
+    // skipped them): keep the raw obj line and its src line verbatim.
+    // ONLY the (scene, layer, frame) key decides - several objects may share
+    // one source, so a file-based check would wrongly drop their rows.
+    int carried = 0;
+    HANDLE h = CreateFileW(mp.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        const DWORD size = GetFileSize(h, nullptr);
+        std::string old;
+        if (size > 0 && size < 16u * 1024u * 1024u) {
+            old.resize(size);
+            DWORD got = 0;
+            ReadFile(h, &old[0], size, &got, nullptr);
+            old.resize(got);
+        }
+        CloseHandle(h);
+        size_t pos = 0;
+        std::vector<std::string> oldSrc, oldObj;
+        while (pos < old.size()) {
+            const size_t end = old.find('\n', pos);
+            std::string line = (end == std::string::npos)
+                ? old.substr(pos) : old.substr(pos, end - pos);
+            pos = (end == std::string::npos) ? old.size() : end + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.compare(0, 4, "src\t") == 0) oldSrc.push_back(line);
+            else if (line.compare(0, 4, "obj\t") == 0) oldObj.push_back(line);
+        }
+        for (const std::string& line : oldObj) {
+            // obj\t<scene>\t<layer>\t<frame>\t<origFile>\t<origScale>[\t<proxy>]
+            const char* p = line.c_str() + 4;
+            const int scene = std::atoi(p);
+            const char* q1 = std::strchr(p, '\t');
+            if (!q1) continue;
+            const int layer = std::atoi(q1 + 1);
+            const char* q2 = std::strchr(q1 + 1, '\t');
+            if (!q2) continue;
+            const int frame = std::atoi(q2 + 1);
+            const char* q3 = std::strchr(q2 + 1, '\t');
+            if (!q3) continue;
+            const char* f0 = q3 + 1;
+            const char* f1 = std::strchr(f0, '\t');
+            const std::string file = f1 ? std::string(f0, f1 - f0)
+                                        : std::string(f0);
+            if (freshKeys.count(keyOf(scene, layer, frame))) continue;
+            for (const std::string& sl : oldSrc) {
+                if (sl.size() > 4 + file.size() &&
+                    sl.compare(4, file.size(), file) == 0 &&
+                    sl[4 + file.size()] == '\t') {
+                    if (carriedSrc.insert(sl).second) t += sl + "\n";
+                    break;
+                }
+            }
+            t += line + "\n";
+            ++carried;
+        }
     }
     if (VPGWriteFileUtf8(mp, t))
-        LogF(L"VPG[map]: written %s (%u bytes)", mp.c_str(), (unsigned)t.size());
+        LogF(L"VPG[map]: written %s (%u bytes, carried=%d)",
+             mp.c_str(), (unsigned)t.size(), carried);
     else
         LogF(L"VPG[map]: FAILED to write %s", mp.c_str());
 }
